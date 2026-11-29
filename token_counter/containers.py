@@ -121,7 +121,7 @@ def _attachment_name(part, index: int) -> str:
 def scan_eml(src: Source, opts: Options, scan: ScanFn, row: Row) -> list[Row]:
     """Headers and text bodies go into the e-mail row; attachments and inline images are scanned separately."""
     msg = email.message_from_bytes(src.read(), policy=email.policy.default)
-    counter = TextCounter()
+    counter = TextCounter(opts)
     counter.feed("".join(f"{k}: {v}\n" for k, v in msg.items()))
     children: list[Row] = []
     for index, part in enumerate(msg.walk()):
@@ -142,7 +142,7 @@ def scan_eml(src: Source, opts: Options, scan: ScanFn, row: Row) -> list[Row]:
     counter.close()
     row.method = "e-mail headers and text (attachments as separate rows)"
     row.chars, row.text_tokens = counter.chars, counter.tokens
-    content = TextCounter()
+    content = TextCounter(opts, row=row)
     body = msg.get_body(preferencelist=("plain", "html"))
     if body is not None:
         try:
@@ -175,7 +175,7 @@ def scan_msg(src: Source, opts: Options, scan: ScanFn, row: Row) -> list[Row]:
 
     msg = extract_msg.openMsg(src.read())
     try:
-        counter = TextCounter()
+        counter = TextCounter(opts)
         header = msg.header
         if header is not None and len(header):
             counter.feed(str(header))
@@ -199,7 +199,7 @@ def scan_msg(src: Source, opts: Options, scan: ScanFn, row: Row) -> list[Row]:
     counter.close()
     row.method = "Outlook e-mail headers and text (attachments as separate rows)"
     row.chars, row.text_tokens = counter.chars, counter.tokens
-    content = TextCounter()
+    content = TextCounter(opts, row=row)
     feed_content(content, body)
     content.close()
     row.clean_chars, row.clean_text_tokens = content.chars, content.tokens

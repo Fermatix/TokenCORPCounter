@@ -74,6 +74,7 @@ def _fallback(src: Source, row: Row, opts: Options, error: Exception) -> Row:
     row.chars, row.text_tokens, row.images, row.image_tokens = 0, 0, 0, 0
     row.notes.append(f"not parsed: {_describe(error)}")
     row.clean_text_tokens = row.clean_chars = 0
+    row.language_counts = {} if opts.languages else None
     row.clean_counted = False
     row.error = True
     count_binary(src, row, opts)
@@ -121,7 +122,7 @@ def scan(src: Source, opts: Options) -> list[Row]:
             row.checksum = checksum.hexdigest()
         except OSError:
             pass
-    if opts.base64 and rows[0] is row:
+    if opts.base64 and not opts.languages_only and rows[0] is row:
         try:
             with src.open() as f:
                 row.base64_tokens = count_base64(f)[0]

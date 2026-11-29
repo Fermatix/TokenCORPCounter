@@ -125,8 +125,8 @@ def _zip_images(zf: zipfile.ZipFile, prefix: str, row: Row, opts: Options) -> No
 
 def count_zip_document(src: Source, row: Row, opts: Options, kind: str) -> None:
     """docx, pptx, OpenDocument and EPUB: visible text of every content part + metadata + embedded images."""
-    counter = TextCounter()
-    content = TextCounter()
+    counter = TextCounter(opts)
+    content = TextCounter(opts, row=row)
     with src.open() as f, zipfile.ZipFile(f) as zf:
         names = sorted(zf.namelist(), key=_natural)
         for meta in ("docProps/core.xml", "meta.xml"):
@@ -294,7 +294,7 @@ def count_xlsx(src: Source, row: Row, opts: Options) -> None:
     """Stream actual cells; preserve numbers with invalid date styles and cached formulas."""
     from openpyxl.utils.datetime import CALENDAR_MAC_1904, CALENDAR_WINDOWS_1900
 
-    counter, content = TextCounter(), TextCounter()
+    counter, content = TextCounter(opts), TextCounter(opts, row=row)
     issues = {"dates": 0, "formulas": 0}
     with src.open() as stream, zipfile.ZipFile(stream) as zf:
         workbook = ET.fromstring(zf.read("xl/workbook.xml"))
@@ -338,7 +338,7 @@ def count_xlsx(src: Source, row: Row, opts: Options) -> None:
 def count_xls(src: Source, row: Row, opts: Options) -> None:
     import xlrd
 
-    counter, content = TextCounter(), TextCounter()
+    counter, content = TextCounter(opts), TextCounter(opts, row=row)
     data = src.read()
     try:
         book = xlrd.open_workbook(file_contents=data, on_demand=True, logfile=io.StringIO())
@@ -397,8 +397,8 @@ def _pdf_image_dims(reader) -> list[tuple[int, int]]:
 def count_pdf(src: Source, row: Row, opts: Options) -> None:
     from pypdf import PdfReader
 
-    counter = TextCounter()
-    content = TextCounter()
+    counter = TextCounter(opts)
+    content = TextCounter(opts, row=row)
     with src.open() as f:
         reader = PdfReader(f)
         if reader.is_encrypted and not reader.decrypt(""):
@@ -423,7 +423,8 @@ def count_pdf(src: Source, row: Row, opts: Options) -> None:
     content.close()
     for w, h in dims:
         row.images += 1
-        row.image_tokens += image_tokens(w, h, opts.image_detail)
+        if not opts.languages_only:
+            row.image_tokens += image_tokens(w, h, opts.image_detail)
     row.method = f"text of {pages} pages + metadata + embedded images"
     row.chars, row.text_tokens = counter.chars, counter.tokens
     row.clean_chars, row.clean_text_tokens = content.chars, content.tokens
@@ -451,7 +452,7 @@ def count_ole_strings(src: Source, row: Row, opts: Options, kind: str) -> None:
             ole.close()
     parts = [m.group().decode("utf-16-le", "replace") for m in _UTF16_RUN.finditer(data)]
     parts += [m.group().decode("ascii") for m in _ASCII_RUN.finditer(data)]
-    counter = TextCounter()
+    counter = TextCounter(opts, row=row)
     counter.feed("\n".join(parts))
     counter.close()
     row.method = "text strings from a binary format"

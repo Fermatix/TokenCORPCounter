@@ -61,14 +61,19 @@ def add_image(row: Row, stream: BinaryIO, opts: Options) -> bool:
     except Exception:
         return False
     row.images += 1
-    row.image_tokens += image_tokens(w, h, opts.image_detail)
+    if not opts.languages_only:
+        row.image_tokens += image_tokens(w, h, opts.image_detail)
     return True
 
 
 def count_text_file(src: Source, row: Row, opts: Options) -> None:
     enc = sniff_encoding(src.head(), complete=src.size <= 1 << 16) or "utf-8"
     decoder = codecs.getincrementaldecoder(enc)(errors="replace")
-    counter = TextCounter()
+    parts = src.path.replace("\\", "/").lower().split("/")
+    artifact = ".state" in parts or src.ext in {".log", ".lock", ".done"}
+    structured = src.ext in {".json", ".jsonl", ".ndjson", ".ipynb", ".geojson", ".csv", ".tsv",
+                             ".md", ".markdown", ".mdx", ".html", ".htm", ".xhtml", ".xml", ".svg"}
+    counter = TextCounter(opts, row=row if not structured and not artifact else None)
     checksum = hashlib.sha256()
     with src.open() as f:
         while chunk := f.read(1 << 20):
@@ -81,15 +86,12 @@ def count_text_file(src: Source, row: Row, opts: Options) -> None:
     row.checksum = checksum.hexdigest()
     row.clean_chars, row.clean_text_tokens = counter.chars, counter.tokens
 
-    parts = src.path.replace("\\", "/").lower().split("/")
-    if ".state" in parts or src.ext in {".log", ".lock", ".done"}:
+    if artifact:
         row.clean_chars = row.clean_text_tokens = 0
         return
-    structured = src.ext in {".json", ".jsonl", ".ndjson", ".ipynb", ".geojson", ".csv", ".tsv",
-                             ".md", ".markdown", ".mdx", ".html", ".htm", ".xhtml", ".xml", ".svg"}
     if not structured:
         return
-    content = TextCounter()
+    content = TextCounter(opts, row=row)
     try:
         with src.open() as f:
             if src.ext in {".json", ".jsonl", ".ndjson", ".ipynb", ".geojson"}:
@@ -126,7 +128,7 @@ def count_image(src: Source, row: Row, opts: Options) -> None:
     with src.open() as f:
         w, h, frames = image_size(f)
     row.images = 1
-    row.image_tokens = image_tokens(w, h, opts.image_detail)
+    row.image_tokens = 0 if opts.languages_only else image_tokens(w, h, opts.image_detail)
     row.method = f"image {w}x{h}, GPT-4o vision detail={opts.image_detail}"
     if frames > 1:
         row.notes.append(f"frames: {frames}, only the first counted")
