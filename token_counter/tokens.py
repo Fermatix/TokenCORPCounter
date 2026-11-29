@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import math
+import os
 import re
+import tempfile
+from pathlib import Path
 from typing import BinaryIO
 
 import tiktoken
+
+from .core import Options, Row
 
 ENCODING_NAME = "o200k_base"
 
@@ -22,11 +28,27 @@ _NEWLINE_CUT = re.compile(r"\n(?=[^\s/])")
 _PUNCT_CUT = re.compile(r"[^\W_](?=[ !-&(-/:-@\[-`{-~])")
 
 _encoding: tiktoken.Encoding | None = None
+_VOCABULARY_URL = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"
+_VOCABULARY_HASH = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
+
+
+def prepare_encoding() -> None:
+    """Explicit setup step: allow tiktoken to download its public vocabulary."""
+    tiktoken.get_encoding(ENCODING_NAME)
 
 
 def encoding() -> tiktoken.Encoding:
     global _encoding
     if _encoding is None:
+        # Check the same cache and hash as tiktoken before calling it: otherwise
+        # a missing/corrupt cache would silently trigger an HTTP request.
+        cache_dir = os.environ.get("TIKTOKEN_CACHE_DIR", os.environ.get(
+            "DATA_GYM_CACHE_DIR", os.path.join(tempfile.gettempdir(), "data-gym-cache")))
+        cache_key = hashlib.sha1(_VOCABULARY_URL.encode()).hexdigest()
+        cache = Path(cache_dir) / cache_key
+        if not cache_dir or not cache.is_file() or hashlib.sha256(cache.read_bytes()).hexdigest() != _VOCABULARY_HASH:
+            raise RuntimeError("Local tokenizer vocabulary is missing or invalid. Run make setup with internet "
+                               "access first. Analysis never downloads it automatically.")
         _encoding = tiktoken.get_encoding(ENCODING_NAME)
     return _encoding
 
@@ -47,16 +69,27 @@ def _cut_point(text: str, start: int, end: int) -> int:
 class TextCounter:
     """Incremental token counter: feed text in arbitrary pieces, get the exact total."""
 
-    def __init__(self) -> None:
+    def __init__(self, opts: Options | None = None, *, row: Row | None = None) -> None:
         self.tokens = 0
         self.chars = 0
         self._parts: list[str] = []
         self._pending = 0
+        self._count_tokens = not (opts and opts.languages_only)
+        self._row = row
+        self._languages = None
+        if opts and opts.languages and row is not None:
+            from .languages import LanguageCounter
+
+            self._languages = LanguageCounter()
 
     def feed(self, text: str) -> None:
         if not text:
             return
         self.chars += len(text)
+        if self._languages is not None:
+            self._languages.feed(text)
+        if not self._count_tokens:
+            return
         self._parts.append(text)
         self._pending += len(text)
         if self._pending <= CHUNK_CHARS:
@@ -77,6 +110,8 @@ class TextCounter:
         self._pending = len(tail)
 
     def close(self) -> int:
+        if self._languages is not None:
+            self._row.language_counts = self._languages.close()
         if self._parts:
             self.tokens += len(encoding().encode_ordinary("".join(self._parts)))
             self._parts.clear()

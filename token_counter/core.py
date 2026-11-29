@@ -15,6 +15,12 @@ class Options:
     base64: bool = False
     max_depth: int = 8
     max_member_bytes: int = 2 << 30
+    languages: bool = False
+    languages_only: bool = False
+
+    def __post_init__(self) -> None:
+        if self.languages_only:
+            self.languages = True
 
 
 @dataclass
@@ -87,6 +93,7 @@ class Row:
     checksum: str = ""
     duplicate_of: str = ""
     error: bool = False
+    language_counts: dict[str, int] | None = None
 
     @property
     def clean_tokens(self) -> int:

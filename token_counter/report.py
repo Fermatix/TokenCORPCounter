@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import csv
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
 from .core import Row
+from . import languages
 from .tokens import ENCODING_NAME
 
 TOKEN_COLUMNS = ["clean_tokens", "dirty_tokens", "clean_attachment_text_tokens", "attachment_text_tokens",
@@ -44,7 +45,21 @@ DEFINITIONS = {
     "not_counted": "All files without a content count: read errors, unsupported binary/media, or explicitly skipped files.",
     "text_tokens": "Compatibility total: dirty_tokens + attachment_text_tokens.",
     "total_tokens": "Compatibility alias of dirty_with_attachments.",
+    "language_letters": "Alphabetic characters in clean text and text attachments, including unknown segments. "
+                        "URLs and email addresses excluded. Duplicates included; no OCR or transcription.",
+    "unknown_percent": "Percent of language_letters in short or ambiguous segments. Included in the denominator.",
+    "percent": "Share of all analyzed alphabetic characters, including unknown. Not model confidence.",
+    "letters": "Alphabetic characters assigned to this language (or unknown).",
 }
+
+
+def _definition(column: str) -> str | None:
+    if column in DEFINITIONS:
+        return DEFINITIONS[column]
+    if column.endswith("_percent"):
+        return f"Percent of language_letters assigned to {column.removesuffix('_percent')} (ISO 639-1). " \
+               "Weighted by letters, including unknown in the denominator; not model confidence."
+    return None
 
 
 def source_of(path: str) -> str:
@@ -80,22 +95,30 @@ def _token_record(row: Row) -> dict:
     }
 
 
-def _file_record(row: Row) -> dict:
+def _file_record(row: Row, language_columns: list[str]) -> dict:
     return {
         "file": row.path, "category": row.category, "format": row.fmt, "size_bytes": row.size,
         "method": row.method, "chars": row.chars, "clean_chars": row.clean_chars, "images": row.images,
         **_token_record(row), "is_attachment": row.is_attachment, "counted": row.counted, "error": row.error,
         "clean_counted": row.clean_counted, "duplicate_of": row.duplicate_of,
         "base64_tokens": row.base64_tokens, "note": row.note,
+        **(languages.record(row.language_counts or {}, language_columns) if language_columns else {}),
     }
 
 
-def summarize(rows: list[Row], by: str) -> tuple[list[dict], dict]:
+def summarize(rows: list[Row], by: str, with_languages: bool | None = None) -> tuple[list[dict], dict]:
     """Totals per source or per category, heaviest first, plus the grand total."""
     group_key = _GROUP_KEYS[by]
     groups: dict[str, dict] = defaultdict(lambda: dict.fromkeys(SUMMARY_COLUMNS, 0))
+    if with_languages is None:
+        with_languages = any(row.language_counts is not None for row in rows)
+    language_columns = languages.columns(rows) if with_languages else []
+    language_counts: dict[str, Counter] = defaultdict(Counter)
     for row in rows:
-        g = groups[group_key(row)]
+        key = group_key(row)
+        g = groups[key]
+        if with_languages:
+            language_counts[key].update(row.language_counts or {})
         g["files"] += 1
         g["attachment_files"] += row.is_attachment
         g["size_bytes"] += row.size
@@ -108,44 +131,67 @@ def summarize(rows: list[Row], by: str) -> tuple[list[dict], dict]:
         g["errors"] += row.error
         g["clean_errors"] += row.counted and not row.clean_counted
         g["duplicate_files"] += bool(row.duplicate_of)
-    summary = [{by: k, **v} for k, v in sorted(groups.items(), key=lambda kv: -kv[1]["total_tokens"])]
+    summary = [{by: k, **v, **(languages.record(language_counts[k], language_columns) if with_languages else {})}
+               for k, v in sorted(groups.items(), key=lambda kv: -kv[1]["total_tokens"])]
     total = {by: "TOTAL", **{c: sum(s[c] for s in summary) for c in SUMMARY_COLUMNS}}
+    if with_languages:
+        combined: Counter = Counter()
+        for counts in language_counts.values():
+            combined.update(counts)
+        total.update(languages.record(combined, language_columns))
     return summary, total
 
 
-def _columns(with_base64: bool) -> list[str]:
-    return [c for c in FILE_COLUMNS if with_base64 or c != "base64_tokens"]
+def _columns(with_base64: bool, language_columns: list[str], languages_only: bool) -> list[str]:
+    return [c for c in FILE_COLUMNS if (with_base64 or c != "base64_tokens")
+            and (not languages_only or c not in TOKEN_COLUMNS + ["base64_tokens"])] + language_columns
 
 
-def _files_total(total: dict) -> dict:
-    return {"file": "TOTAL", **{c: total[c] for c in ("size_bytes", "images", *TOKEN_COLUMNS)}}
+def _files_total(total: dict, language_columns: list[str]) -> dict:
+    return {"file": "TOTAL", **{c: total[c] for c in ("size_bytes", "images", *TOKEN_COLUMNS, *language_columns)}}
 
 
-def write_report(rows: list[Row], out: Path, with_base64: bool) -> None:
+def write_report(rows: list[Row], out: Path, with_base64: bool, *,
+                 with_languages: bool | None = None, languages_only: bool = False) -> None:
     mark_duplicates(rows)
-    records = [_file_record(r) for r in rows]
-    sources = summarize(rows, "source")
-    categories = summarize(rows, "category")
-    columns = _columns(with_base64)
+    if with_languages is None:
+        with_languages = any(row.language_counts is not None for row in rows)
+    language_columns = languages.columns(rows) if with_languages else []
+    records = [_file_record(r, language_columns) for r in rows]
+    sources = summarize(rows, "source", with_languages)
+    categories = summarize(rows, "category", with_languages)
+    columns = _columns(with_base64, language_columns, languages_only)
+    summary_columns = [c for c in SUMMARY_COLUMNS if not languages_only or
+                       c not in TOKEN_COLUMNS + ["text_tokens", "total_tokens"]] + language_columns
+    language_table = languages.totals(rows) if with_languages else None
+    language_method = languages.metadata() if with_languages else None
+    definitions = {c: _definition(c) for c in dict.fromkeys([*columns, *summary_columns, "letters", "percent"])
+                   if _definition(c)}
     suffix = out.suffix.lower()
     out.parent.mkdir(parents=True, exist_ok=True)
     if suffix == ".json":
-        payload = {"encoding": ENCODING_NAME, "definitions": DEFINITIONS,
-                   "total": {c: sources[1][c] for c in SUMMARY_COLUMNS},
-                   "sources": sources[0], "categories": categories[0],
+        payload = {"encoding": None if languages_only else ENCODING_NAME, "definitions": definitions,
+                   "total": {c: sources[1][c] for c in summary_columns},
+                   "sources": [{c: s[c] for c in ["source", *summary_columns]} for s in sources[0]],
+                   "categories": [{c: s[c] for c in ["category", *summary_columns]} for s in categories[0]],
                    "files": [{c: r[c] for c in columns} for r in records]}
+        if with_languages:
+            payload.update(languages=language_table, language_method=language_method)
+            for row, record in zip(rows, payload["files"]):
+                record["language_counts"] = row.language_counts or {}
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     elif suffix == ".md":
-        out.write_text(_markdown(records, sources, categories, columns), encoding="utf-8")
+        out.write_text(_markdown(records, sources, categories, columns, summary_columns,
+                                 language_table, language_method, definitions, languages_only), encoding="utf-8")
     elif suffix == ".xlsx":
-        _write_xlsx(records, sources, categories, columns, out)
+        _write_xlsx(records, sources, categories, columns, summary_columns, out, language_table, language_method)
     else:
         # A CSV holds one table, so it gets the files; utf-8-sig so Excel opens non-ASCII paths correctly
         with out.open("w", newline="", encoding="utf-8-sig") as f:
             writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(records)
-            writer.writerow(_files_total(sources[1]))
+            writer.writerow(_files_total(sources[1], language_columns))
 
 
 @lru_cache(maxsize=2)
@@ -155,34 +201,36 @@ def _xlsx_font(bold: bool):
     return Font(name="Arial", size=10, bold=bold)
 
 
-def _append_xlsx(ws, values, header: bool = False, total: bool = False) -> None:
+def _append_xlsx(ws, values, header: bool = False, total: bool = False, columns=()) -> None:
     from openpyxl.cell import WriteOnlyCell
     from openpyxl.comments import Comment
 
     cells = []
-    for value in values:
+    for index, value in enumerate(values):
         cell = WriteOnlyCell(ws, value=value)
         if isinstance(value, str):
             cell.data_type = "s"  # Paths and notes are literal data, even when they start with '='.
         cell.font = _xlsx_font(header or total)
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            cell.number_format = "#,##0"
-        if header and value in DEFINITIONS:
-            cell.comment = Comment(DEFINITIONS[value], "Token counter")
+            column = columns[index] if columns else ""
+            cell.number_format = '0.00"%"' if column.endswith("_percent") or column == "percent" else "#,##0"
+        if header and _definition(value):
+            cell.comment = Comment(_definition(value), "Token counter")
         cells.append(cell)
     ws.append(cells)
 
 
-def _summary_sheet(ws, by: str, summary: list[dict], total: dict) -> None:
-    header = [by] + SUMMARY_COLUMNS
+def _summary_sheet(ws, by: str, summary: list[dict], total: dict, summary_columns: list[str]) -> None:
+    header = [by] + summary_columns
     ws.column_dimensions["A"].width = 40
     _append_xlsx(ws, header, header=True)
     for s in summary:
-        _append_xlsx(ws, [s[c] for c in header])
-    _append_xlsx(ws, [total[c] for c in header], total=True)
+        _append_xlsx(ws, [s[c] for c in header], columns=header)
+    _append_xlsx(ws, [total[c] for c in header], total=True, columns=header)
 
 
-def _write_xlsx(records, sources, categories, columns, out: Path) -> None:
+def _write_xlsx(records, sources, categories, columns, summary_columns, out: Path,
+                language_table, language_method) -> None:
     from openpyxl import Workbook
     from openpyxl.utils import get_column_letter
 
@@ -190,8 +238,8 @@ def _write_xlsx(records, sources, categories, columns, out: Path) -> None:
     by_source = wb.create_sheet("sources")
     files = wb.create_sheet("files")
     by_category = wb.create_sheet("categories")
-    for sheet, width in ((by_source, len(SUMMARY_COLUMNS) + 1), (files, len(columns)),
-                         (by_category, len(SUMMARY_COLUMNS) + 1)):
+    for sheet, width in ((by_source, len(summary_columns) + 1), (files, len(columns)),
+                         (by_category, len(summary_columns) + 1)):
         sheet.freeze_panes = "B2"
         for column in range(2, width + 1):
             sheet.column_dimensions[get_column_letter(column)].width = 22
@@ -200,13 +248,30 @@ def _write_xlsx(records, sources, categories, columns, out: Path) -> None:
     for column in ("note", "duplicate_of"):
         files.column_dimensions[get_column_letter(columns.index(column) + 1)].width = 70
     files.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{len(records) + 1}"
-    _summary_sheet(by_source, "source", *sources)
+    _summary_sheet(by_source, "source", *sources, summary_columns)
     _append_xlsx(files, columns, header=True)
     for r in records:
-        _append_xlsx(files, [r[c] for c in columns])
-    total = _files_total(sources[1])
-    _append_xlsx(files, [total.get(c) for c in columns], total=True)
-    _summary_sheet(by_category, "category", *categories)
+        _append_xlsx(files, [r[c] for c in columns], columns=columns)
+    language_columns = [c for c in columns if c == "language_letters" or c.endswith("_percent")]
+    total = _files_total(sources[1], language_columns)
+    _append_xlsx(files, [total.get(c) for c in columns], total=True, columns=columns)
+    _summary_sheet(by_category, "category", *categories, summary_columns)
+    if language_table is not None:
+        ws = wb.create_sheet("languages")
+        header = ["language", "name", "letters", "percent"]
+        ws.freeze_panes = "B2"
+        for column in "ABCD":
+            ws.column_dimensions[column].width = 24
+        _append_xlsx(ws, header, header=True)
+        for record in language_table:
+            _append_xlsx(ws, [record[c] for c in header], columns=header)
+        letter_total = sum(r["letters"] for r in language_table)
+        _append_xlsx(ws, ["TOTAL", "", letter_total, 100.0 if letter_total else 0.0], total=True, columns=header)
+        _append_xlsx(ws, [])
+        for key, value in language_method.items():
+            if isinstance(value, dict):
+                value = ", ".join(f"{code}: {name}" for code, name in sorted(value.items()))
+            _append_xlsx(ws, [key, value])
     wb.save(out)
 
 
@@ -219,26 +284,36 @@ def _md_table(header: list[str], rows: list[list]) -> str:
     return "\n".join(lines)
 
 
-def _md_summary(by: str, summary: list[dict], total: dict) -> str:
-    header = [by] + SUMMARY_COLUMNS
+def _md_summary(by: str, summary: list[dict], total: dict, summary_columns) -> str:
+    header = [by] + summary_columns
     return _md_table(header, [[s[c] for c in header] for s in summary + [total]])
 
 
-def _markdown(records, sources, categories, columns) -> str:
+def _markdown(records, sources, categories, columns, summary_columns,
+              language_table, language_method, definitions, languages_only) -> str:
     total = sources[1]
-    return (
+    introduction = "# Languages\n\n" if languages_only else (
         f"# Tokens ({ENCODING_NAME})\n\n"
         f"**Full input with attachments: {_n(total['dirty_with_attachments'])}**; "
         f"clean with attachments: {_n(total['clean_with_attachments'])}; "
         f"unique clean with attachments: {_n(total['unique_clean_with_attachments'])}.\n\n"
+    )
+    language_section = ""
+    if language_table is not None:
+        header = ["language", "name", "letters", "percent"]
+        language_section = ("\n\n## Languages\n\n" + _md_table(header, [[r[c] for c in header] for r in language_table])
+                            + "\n\n" + json.dumps(language_method, ensure_ascii=False))
+    return (
+        introduction +
         "## By source\n\n"
-        + _md_summary("source", *sources)
+        + _md_summary("source", *sources, summary_columns)
         + "\n\n## By category\n\n"
-        + _md_summary("category", *categories)
+        + _md_summary("category", *categories, summary_columns)
         + "\n\n## Files\n\n"
         + _md_table(columns, [[r[c] for c in columns] for r in records])
+        + language_section
         + "\n\n## Column definitions\n\n"
-        + "\n".join(f"- `{key}`: {value}" for key, value in DEFINITIONS.items()) + "\n"
+        + "\n".join(f"- `{key}`: {value}" for key, value in definitions.items()) + "\n"
     )
 
 
@@ -266,8 +341,23 @@ def _print_groups(title: str, by: str, summary: list[dict], total: dict, top: in
               f"{s['errors']:>7} {s['not_counted']:>12}")
 
 
-def print_summary(rows: list[Row], top: int = 25) -> None:
+def print_languages(rows: list[Row]) -> None:
+    print("\nLanguages (percent of clean letters including unknown; text attachments and duplicates included):")
+    summary = languages.totals(rows)
+    for entry in summary:
+        print(f"{entry['language']:<8} {entry['name']:<16} {entry['percent']:7.2f}%  {_n(entry['letters'])} letters")
+    if not summary:
+        print("No alphabetic clean text found; language shares are undefined (report columns contain zero).")
+    print(f"Read errors: {sum(row.error for row in rows)}; "
+          f"clean extraction errors: {sum(row.counted and not row.clean_counted for row in rows)}")
+
+
+def print_summary(rows: list[Row], top: int = 25, *, with_languages: bool = False,
+                  languages_only: bool = False) -> None:
     mark_duplicates(rows)
+    if languages_only:
+        print_languages(rows)
+        return
     shown = sorted(rows, key=lambda r: -r.total_tokens)[:top]
     width = min(70, max([len(r.path) for r in shown] + [4]))
     title = "Files" if len(rows) <= top else f"Top {top} files by tokens (report rows: {len(rows)})"
@@ -286,3 +376,5 @@ def print_summary(rows: list[Row], top: int = 25) -> None:
           f"unique clean with attachments: {_n(total['unique_clean_with_attachments'])}")
     print(f"Exact duplicate files: {total['duplicate_files']} ({_n(total['duplicate_tokens'])} full tokens); "
           f"read errors: {total['errors']}; clean extraction errors: {total['clean_errors']}")
+    if with_languages:
+        print_languages(rows)
