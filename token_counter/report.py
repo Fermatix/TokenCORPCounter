@@ -75,6 +75,12 @@ def source_of(path: str) -> str:
     return head + sep
 
 
+def _short_path(path: str) -> str:
+    """Last directory and filename for the spreadsheet's file column."""
+    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    return "/".join(parts[-2:])
+
+
 _GROUP_KEYS = {"source": lambda row: source_of(row.path), "category": lambda row: row.category}
 
 
@@ -258,7 +264,7 @@ def _write_xlsx(records, sources, categories, columns, summary_columns, out: Pat
     _summary_sheet(by_source, "source", *sources, summary_columns)
     _append_xlsx(files, columns, header=True)
     for r in records:
-        _append_xlsx(files, [r[c] for c in columns], columns=columns)
+        _append_xlsx(files, [_short_path(r[c]) if c == "file" else r[c] for c in columns], columns=columns)
     language_columns = [c for c in columns if c == "language_letters" or c.endswith("_percent")]
     total = _files_total(sources[1], language_columns)
     _append_xlsx(files, [total.get(c) for c in columns], total=True, columns=columns)

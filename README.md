@@ -47,7 +47,7 @@ Quote paths that contain spaces or non-ASCII characters. The report format is ta
 The `.xlsx` report has four sheets (three with `--no-languages`):
 
 1. `sources` — totals per source. A source is each folder or file directly inside `--path`; an archive in the root counts as one source with everything inside it.
-2. `files` — every file, including archive members (`archive.zip!/dir/file.txt`) and e-mail attachments.
+2. `files` — every file, including archive members and e-mail attachments. The `file` column shows only the last directory and filename (`dir/file.txt`).
 3. `categories` — totals per file type: text, pdf, image, media and so on.
 4. `languages` — total letters and percentages for each detected language, plus the method, thresholds, model version and supported languages.
 
