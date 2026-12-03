@@ -34,9 +34,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     language_flags.add_argument("--languages-only", action="store_true",
                                help="identify languages locally without loading a tokenizer or counting tokens")
     p.add_argument("--image-detail", choices=["high", "low"], default="high",
-                   help="image token mode (default: high)")
+                   help="GPT-4o image token estimate: high uses resized dimensions, low=85 per image (default: high)")
     p.add_argument("--base64", action="store_true",
-                   help="add a base64_tokens column: each whole file as base64 (as in a raw API request); "
+                   help="add a base64_tokens column for each reported file's locally encoded raw bytes; "
                    "not included in the clean or full totals")
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                    help="skip files and folders matching a glob, repeatable: --exclude '*.log'")

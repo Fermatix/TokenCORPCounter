@@ -8,6 +8,7 @@ import math
 import os
 import re
 import tempfile
+from fractions import Fraction
 from pathlib import Path
 from typing import BinaryIO
 
@@ -80,14 +81,18 @@ class TextCounter:
         if opts and opts.languages and row is not None:
             from .languages import LanguageCounter
 
-            self._languages = LanguageCounter()
+            self._languages = LanguageCounter(path=row.path, fmt=row.fmt)
 
-    def feed(self, text: str) -> None:
+    def feed(self, text: str, *, language_text: str | None = None) -> None:
         if not text:
             return
         self.chars += len(text)
         if self._languages is not None:
-            self._languages.feed(text)
+            if language_text is not None:
+                from .languages import letters
+
+                self._languages.excluded_letters += letters(text) - letters(language_text)
+            self._languages.feed(text if language_text is None else language_text + "\n")
         if not self._count_tokens:
             return
         self._parts.append(text)
@@ -112,6 +117,7 @@ class TextCounter:
     def close(self) -> int:
         if self._languages is not None:
             self._row.language_counts = self._languages.close()
+            self._row.language_excluded_letters = self._languages.excluded_letters
         if self._parts:
             self.tokens += len(encoding().encode_ordinary("".join(self._parts)))
             self._parts.clear()
@@ -138,11 +144,20 @@ def count_base64(stream: BinaryIO, block: int = 3 * (1 << 20)) -> tuple[int, int
 
 
 def image_tokens(width: int, height: int, detail: str = "high") -> int:
-    """GPT-4o / GPT-4.1 / o-series vision cost: 85 base + 170 per 512px tile after resizing."""
-    if detail == "low" or width <= 0 or height <= 0:
+    """GPT-4o estimate: 85 base + 170 per 512px tile; no OCR or content multiplier.
+
+    https://developers.openai.com/api/docs/guides/images-vision#calculating-costs
+    """
+    if detail not in {"low", "high"}:
+        raise ValueError(f"unsupported image detail: {detail}")
+    if width <= 0 or height <= 0:
+        raise ValueError("image dimensions must be positive")
+    if detail == "low":
         return 85
-    scale = min(1.0, 2048 / max(width, height))
+    # Exact ratios avoid an extra tile from floating-point drift at 512px boundaries.
+    scale = min(Fraction(1), Fraction(2048, max(width, height)))
     w, h = width * scale, height * scale
-    scale = min(1.0, 768 / min(w, h))
-    w, h = w * scale, h * scale
+    if min(w, h) > 768:
+        scale = Fraction(768) / min(w, h)
+        w, h = math.floor(w * scale), math.floor(h * scale)
     return 85 + 170 * math.ceil(w / 512) * math.ceil(h / 512)

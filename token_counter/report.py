@@ -26,7 +26,13 @@ DEFINITIONS = {
                     "text, tables and metadata. Attachments excluded.",
     "attachment_text_tokens": "Full extracted text of attachment files, including their service fields.",
     "clean_attachment_text_tokens": "Attachment text after removing service fields and markup.",
-    "image_tokens": "Estimated vision tokens of standalone and embedded images, not OCR text.",
+    "image_tokens": "GPT-4o vision estimate for standalone and embedded images: low=85; high=85+170 per "
+                    "512px tile after fitting within 2048px and limiting the short side to 768px. "
+                    "Round down the long side when limiting the short side. No enlargement. "
+                    "Depends on dimensions/detail, not picture subject or byte size. "
+                    "No OCR; only the first frame of an animated/multipage image is counted.",
+    "base64_tokens": "o200k_base tokens in the locally encoded raw bytes of each reported file. "
+                     "A separate string estimate, excluded from all text, image and attachment totals.",
     "attachment_tokens": "attachment_text_tokens + image_tokens. Image cost is added exactly once.",
     "clean_with_attachments": "clean_tokens + clean_attachment_text_tokens + image_tokens.",
     "dirty_with_attachments": "dirty_tokens + attachment_tokens; the complete counted input, including duplicates.",
@@ -45,8 +51,9 @@ DEFINITIONS = {
     "not_counted": "All files without a content count: read errors, unsupported binary/media, or explicitly skipped files.",
     "text_tokens": "Compatibility total: dirty_tokens + attachment_text_tokens.",
     "total_tokens": "Compatibility alias of dirty_with_attachments.",
-    "language_letters": "Alphabetic characters in clean text and text attachments, including unknown segments. "
-                        "URLs and email addresses excluded. Duplicates included; no OCR or transcription.",
+    "language_letters": "Alphabetic characters in clean prose and text attachments, including unknown segments. "
+                        "Source code/diffs, fenced/inline Markdown code, identifiers, placeholders, Figma layer "
+                        "prefixes, URLs and email addresses excluded. Duplicates included; no OCR or transcription.",
     "unknown_percent": "Percent of language_letters in short or ambiguous segments. Included in the denominator.",
     "percent": "Share of all analyzed alphabetic characters, including unknown. Not model confidence.",
     "letters": "Alphabetic characters assigned to this language (or unknown).",

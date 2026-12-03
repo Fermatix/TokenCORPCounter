@@ -86,14 +86,23 @@ def content_text(text: str) -> str:
     return " ".join(text.split())
 
 
-def feed_content(counter: TextCounter, text: str) -> None:
+def feed_content(counter: TextCounter, text: str, *, language_text: str | None = None) -> None:
     text = content_text(text)
     if text:
-        counter.feed(text + "\n")
+        counter.feed(text + "\n", language_text=content_text(language_text) if language_text is not None else None)
 
 
-def count_json(stream: BinaryIO, counter: TextCounter, *, slack: bool = False) -> None:
+def count_json(stream: BinaryIO, counter: TextCounter, *, slack: bool = False, figma: bool = False) -> None:
     import ijson
+
+    if figma:
+        # Figma's scene graph mostly describes geometry, paints and typography.
+        # Only TEXT-node characters are document content; layer names, enum
+        # values, font names and numeric coordinates must not become prose.
+        for prefix, event, value in ijson.parse(stream, multiple_values=True):
+            if event == "string" and prefix.rsplit(".", 1)[-1] == "characters":
+                feed_content(counter, value)
+        return
 
     if slack:
         # Slack's text and blocks are alternative representations. Work one
@@ -200,11 +209,13 @@ def count_markdown(stream: io.TextIOBase, counter: TextCounter) -> None:
         if stripped.startswith(("```", "~~~")):
             fence = not fence
             continue
+        language_line = ""
         if not fence:
             if _LABEL.match(line) or re.fullmatch(r"[\s|:\-]+", line):
                 continue
             line = _IMAGE.sub("", line)
             line = _LINK.sub(r"\1", line)
             line = re.sub(r"^\s{0,3}(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)", "", line)
+            language_line = re.sub(r"(`+).*?\1", " ", line)
             line = line.replace("**", "").replace("__", "").replace("`", "")
-        feed_content(counter, line)
+        feed_content(counter, line, language_text=language_line)
