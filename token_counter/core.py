@@ -94,6 +94,7 @@ class Row:
     duplicate_of: str = ""
     error: bool = False
     language_counts: dict[str, int] | None = None
+    language_excluded_letters: int = 0
 
     @property
     def clean_tokens(self) -> int:

@@ -421,10 +421,16 @@ def count_pdf(src: Source, row: Row, opts: Options) -> None:
         pages = len(reader.pages)
     counter.close()
     content.close()
+    invalid_images = 0
     for w, h in dims:
+        if w <= 0 or h <= 0:
+            invalid_images += 1
+            continue
         row.images += 1
         if not opts.languages_only:
             row.image_tokens += image_tokens(w, h, opts.image_detail)
+    if invalid_images:
+        row.notes.append(f"embedded images with invalid dimensions not counted: {invalid_images}")
     row.method = f"text of {pages} pages + metadata + embedded images"
     row.chars, row.text_tokens = counter.chars, counter.tokens
     row.clean_chars, row.clean_text_tokens = content.chars, content.tokens

@@ -75,6 +75,7 @@ def _fallback(src: Source, row: Row, opts: Options, error: Exception) -> Row:
     row.notes.append(f"not parsed: {_describe(error)}")
     row.clean_text_tokens = row.clean_chars = 0
     row.language_counts = {} if opts.languages else None
+    row.language_excluded_letters = 0
     row.clean_counted = False
     row.error = True
     count_binary(src, row, opts)
