@@ -44,6 +44,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="number of processes for language analysis, threads with --no-languages")
     p.add_argument("--max-member-mb", type=int, default=2048,
                    help="do not extract archive members larger than N MB (zip bomb guard)")
+    p.add_argument("--no-files", dest="files", action="store_false", default=True,
+                   help="leave per-file rows out of the report (totals by source and category only)")
     p.add_argument("--top", type=int, default=25, help="how many of the heaviest files and sources to show in the console")
     args = p.parse_args(argv)
     if args.languages_only and args.base64:
@@ -142,6 +144,6 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Files: {len(files)}, report rows: {len(rows)}, time: {time.monotonic() - started:.1f} s")
     if out is not None:
         write_report(rows, out, with_base64=args.base64, with_languages=args.languages,
-                     languages_only=args.languages_only)
+                     languages_only=args.languages_only, with_files=args.files)
         print(f"Report: {out}")
     return 0

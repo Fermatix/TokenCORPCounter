@@ -165,7 +165,7 @@ def _files_total(total: dict, language_columns: list[str]) -> dict:
 
 
 def write_report(rows: list[Row], out: Path, with_base64: bool, *,
-                 with_languages: bool | None = None, languages_only: bool = False) -> None:
+                 with_languages: bool | None = None, languages_only: bool = False, with_files: bool = True) -> None:
     mark_duplicates(rows)
     if with_languages is None:
         with_languages = any(row.language_counts is not None for row in rows)
@@ -187,23 +187,23 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
                    "total": {c: sources[1][c] for c in summary_columns},
                    "sources": [{c: s[c] for c in ["source", *summary_columns]} for s in sources[0]],
                    "categories": [{c: s[c] for c in ["category", *summary_columns]} for s in categories[0]],
-                   "files": [{c: r[c] for c in columns} for r in records]}
+                   "files": [{c: r[c] for c in columns} for r in records] if with_files else []}
         if with_languages:
             payload.update(languages=language_table, language_method=language_method)
             for row, record in zip(rows, payload["files"]):
                 record["language_counts"] = row.language_counts or {}
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     elif suffix == ".md":
-        out.write_text(_markdown(records, sources, categories, columns, summary_columns,
+        out.write_text(_markdown(records if with_files else [], sources, categories, columns, summary_columns,
                                  language_table, language_method, definitions, languages_only), encoding="utf-8")
     elif suffix == ".xlsx":
-        _write_xlsx(records, sources, categories, columns, summary_columns, out, language_table, language_method)
+        _write_xlsx(records if with_files else [], sources, categories, columns, summary_columns, out, language_table, language_method)
     else:
         # A CSV holds one table, so it gets the files; utf-8-sig so Excel opens non-ASCII paths correctly
         with out.open("w", newline="", encoding="utf-8-sig") as f:
             writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
             writer.writeheader()
-            writer.writerows(records)
+            writer.writerows(records if with_files else [])
             writer.writerow(_files_total(sources[1], language_columns))
 
 

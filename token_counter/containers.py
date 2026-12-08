@@ -7,6 +7,7 @@ import email
 import email.policy
 import gzip
 import lzma
+import mmap
 import mimetypes
 import os
 import re
@@ -58,9 +59,27 @@ def scan_zip(src: Source, opts: Options, scan: ScanFn) -> list[Row]:
                 rows.append(_skipped(src, name, info.file_size, "encrypted archive member"))
             elif info.file_size > opts.max_member_bytes:
                 rows.append(_skipped(src, name, info.file_size, "larger than --max-member-mb"))
+            elif info.file_size > SPILL_BYTES:
+                rows += _scan_spilled(src, name, zf.open(info), opts, scan)
             else:
                 rows += scan(Source.from_bytes(src, name, zf.read(info)), opts)
     return rows
+
+
+# Larger members (a Google Vault mbox inside a zip) go through a temporary file instead of memory.
+SPILL_BYTES = 256 << 20
+
+
+def _scan_spilled(parent: Source, name: str, stream, opts: Options, scan: ScanFn) -> list[Row]:
+    name = name.replace("\\", "/").strip("/") or "unnamed"
+    with tempfile.TemporaryDirectory(prefix="token_counter_") as tmp:
+        file = Path(tmp) / "member"
+        with stream, open(file, "wb") as f:
+            while chunk := stream.read(1 << 20):
+                f.write(chunk)
+        member = Source(path=f"{parent.path}!/{name}", name=os.path.basename(name), size=file.stat().st_size,
+                        file=file, depth=parent.depth + 1, attachment=parent.attachment)
+        return scan(member, opts)
 
 
 def scan_tar(src: Source, opts: Options, scan: ScanFn) -> list[Row]:
@@ -159,7 +178,14 @@ _MBOX_FROM = re.compile(rb"^From .*\r?\n", re.M)
 
 
 def scan_mbox(src: Source, opts: Options, scan: ScanFn) -> list[Row]:
-    data = src.read()
+    if src.data is not None or not src.size:
+        return _scan_mbox_data(src, src.read(), opts, scan)
+    # A mailbox can be tens of GB: map it instead of reading, messages are copied out one at a time.
+    with open(src.file, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        return _scan_mbox_data(src, data, opts, scan)
+
+
+def _scan_mbox_data(src: Source, data, opts: Options, scan: ScanFn) -> list[Row]:
     starts = [m.start() for m in _MBOX_FROM.finditer(data)] or [0]
     if starts[0] != 0:
         starts.insert(0, 0)
