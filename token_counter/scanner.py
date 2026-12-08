@@ -21,6 +21,12 @@ def _empty(src: Source, row: Row, opts: Options) -> None:
     row.method = "empty file"
 
 
+# Median bitrates of files with a readable duration in a Seva mail export (Gmail Vault object 020)
+_VIDEO_BYTES_PER_SEC = 650_000
+_AUDIO_BYTES_PER_SEC = 16_000
+_AUDIO_FORMATS = {"mp3", "m4a", "wav", "ogg", "opus", "oga", "flac", "aac", "wma", "amr", "aiff", "aif"}
+
+
 def _media(src: Source, row: Row, opts: Options) -> None:
     count_binary(src, row, opts)
     if not opts.speech or opts.languages_only:
@@ -28,9 +34,11 @@ def _media(src: Source, row: Row, opts: Options) -> None:
         return
     seconds, how = media_duration(src)
     if seconds is None:
+        # No duration in the header: estimate it from the size at a typical bitrate
         row.media_no_duration = True
-        row.notes.append(f"audio/video: duration unknown ({how})")
-        return
+        audio = row.fmt in _AUDIO_FORMATS
+        seconds = row.size / (_AUDIO_BYTES_PER_SEC if audio else _VIDEO_BYTES_PER_SEC)
+        how = "estimated from size"
     row.media_seconds = round(seconds, 1)
     row.media_speech_tokens = round(seconds / 60 * opts.speech_tokens_per_minute)
     row.method = f"speech tokens from duration ({how})"
