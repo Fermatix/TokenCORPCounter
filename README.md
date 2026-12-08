@@ -61,6 +61,8 @@ Quote paths that contain spaces or non-ASCII characters. The report format is ta
 | `--base64` | add a `base64_tokens` column for the encoded bytes of each reported file; not included in the clean or full totals |
 | `--no-languages` | disable language identification, which is enabled by default |
 | `--languages-only` | identify languages without counting tokens or loading the tokenizer vocabulary; incompatible with `--base64` |
+| `--speech-tokens-per-minute N` | speech tokens per minute of audio/video, 180 by default (see Audio and video) |
+| `--no-speech` | do not read audio/video durations; media rows stay at zero as before |
 | `--exclude GLOB` | skip files and folders matching a glob, repeatable |
 | `--workers N` | number of processes when identifying languages (threads with `--no-languages`), up to 8 by default |
 | `--max-member-mb N` | do not extract archive members larger than N MB, 2048 by default |
@@ -97,6 +99,10 @@ A previously aggregated catalog CSV contains no original file contents. To obtai
 | `dirty_with_attachments` | `dirty_tokens + attachment_tokens`, including duplicates |
 | `unique_clean_with_attachments` | same as `clean_with_attachments`, kept for compatibility |
 | `duplicate_tokens` | full tokens of those copies, already included in the full total; do not add again |
+| `media_seconds` | audio/video duration read from the container header |
+| `media_speech_tokens` | `media_seconds / 60 × --speech-tokens-per-minute` |
+| `clean_with_attachments_speech`, `dirty_with_attachments_speech`, `unique_clean_with_attachments_speech` | the matching `*_with_attachments` total plus `media_speech_tokens`; clean totals skip byte-identical copies |
+| `media_files`, `media_no_duration` | audio/video files, and those whose duration could not be read (summary sheets) |
 | `duplicate_of` | path of the first identical file; available on the `files` sheet |
 | `errors` | files whose contents could not be read |
 | `clean_errors` | files with a full count but a failed clean-content extraction |
@@ -120,6 +126,12 @@ Sentences and lines are processed in fragments of up to 1,000 characters, splitt
 The dimensions and detail determine the estimate: a screenshot, diagram and photograph of the same size have the same token count. File size and compression do not change it. This estimate is specific to GPT-4o, not a universal formula for every vision model. For example, 512 × 512 in high detail is 255 tokens; 1024 × 1024 is 765.
 
 Standalone and embedded images contribute to the existing `image_tokens` column and attachment totals once. No OCR is performed. Animated and multipage image files contribute only their first frame. For PDF documents, the counter uses embedded image objects, counting each object once, rather than rendering pages as vision inputs. Remote images are never fetched.
+
+## Audio and video
+
+Audio and video files (standalone, archive members, e-mail attachments) get their duration from the container header without decoding: MP4/MOV/M4A/3GP (including `moov` at the end of the file), MP3, Ogg/Opus, FLAC, WAV, AIFF, WMV/ASF via `mutagen`; Matroska/WebM and AVI by a built-in header reader; anything else via `ffprobe` when it is installed and the file is on disk. Members larger than 256 MB are spilled to a temporary file first, so `ffprobe` also applies to them. A file whose duration cannot be read gets zero and a `duration unknown` note; its size is never used instead.
+
+`media_speech_tokens` is duration × the per-minute rate. The default of 180 is the median `o200k_base` count of transcript speech text per minute of recording over 20 Fermatix call recordings (interquartile range 164–207; with timestamps and speaker labels the transcripts give 244 per minute). The existing columns, including `not_counted`, keep their old meaning, so earlier reports remain comparable; use the `*_speech` totals for text + attachments + speech.
 
 ## Base64
 
