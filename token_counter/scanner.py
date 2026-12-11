@@ -13,7 +13,7 @@ from .media import count_binary, count_image, count_text_file
 from .tokens import count_base64
 
 _PIP_NAMES = {"PIL": "Pillow", "pypdf": "pypdf", "openpyxl": "openpyxl", "xlrd": "xlrd",
-              "olefile": "olefile", "extract_msg": "extract-msg", "py7zr": "py7zr"}
+              "olefile": "olefile", "extract_msg": "extract-msg", "py7zr": "py7zr", "rarfile": "rarfile"}
 
 
 def _empty(src: Source, row: Row, opts: Options) -> None:
@@ -25,18 +25,12 @@ def _media(src: Source, row: Row, opts: Options) -> None:
     row.notes.append("audio/video: no text, needs transcription")
 
 
-def _rar(src: Source, row: Row, opts: Options) -> None:
-    count_binary(src, row, opts)
-    row.notes.append("RAR cannot be unpacked without unrar, contents not counted")
-
-
 HANDLERS = {
     "empty": _empty,
     "text": count_text_file,
     "image": count_image,
     "media": _media,
     "binary": count_binary,
-    "rar": _rar,
     "pdf": count_pdf,
     "xlsx": count_xlsx,
     "xls": count_xls,
@@ -56,6 +50,7 @@ CONTAINERS = {
     "bzip2": lambda s, o, r: c.scan_compressed(s, o, scan, "bzip2"),
     "xz": lambda s, o, r: c.scan_compressed(s, o, scan, "xz"),
     "7z": lambda s, o, r: c.scan_7z(s, o, scan),
+    "rar": lambda s, o, r: c.scan_rar(s, o, scan),
     "mbox": lambda s, o, r: c.scan_mbox(s, o, scan),
     "eml": lambda s, o, r: c.scan_eml(s, o, scan, r),
     "msg": lambda s, o, r: c.scan_msg(s, o, scan, r),
@@ -90,22 +85,41 @@ def _attachment(src: Source) -> bool:
 
 
 def scan(src: Source, opts: Options) -> list[Row]:
+    capture_note = ""
+    signature = b""
     try:
+        if getattr(opts, "figma", False):
+            try:
+                from .figma import capture
+
+                capture(src, opts)
+            except Exception as error:
+                capture_note = f"Figma input not captured ({src.path}): {_describe(error)}"
+        signature = src.head(4) if src.size else b""
         kind = detect(src)
     except OSError as e:  # unreadable file: report it, don't stop the scan
         return [Row(src.path, "error", src.ext.lstrip(".") or "?", "error", src.size, counted=False, error=True,
                     clean_counted=False, is_attachment=_attachment(src),
-                    notes=[f"unreadable: {_describe(e)}"])]
+                    notes=[f"unreadable: {_describe(e)}"] + ([capture_note] if capture_note else []))]
     except Exception:
         kind = "binary"
+    # A bad/encrypted ZIP mimetype entry must not hide every other member during format detection.
+    if kind == "binary" and signature in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
+        kind = "zip"
     row = Row(src.path, category(kind, src), src.ext.lstrip(".") or kind, "", src.size)
+    if kind in {"zip", "tar", "gzip", "bzip2", "xz", "7z", "rar"}:
+        row.category = "archive"
     src.attachment = _attachment(src)
-    row.is_attachment = src.attachment or kind in {"image", "media", "binary", "rar"}
+    row.is_attachment = src.attachment or kind in {"image", "media", "binary"}
     try:
         if kind in CONTAINERS:
             if src.depth >= opts.max_depth:
-                raise ValueError("containers nested too deep")
-            rows = CONTAINERS[kind](src, opts, row)
+                row.category, row.method = "skipped", "skipped"
+                row.counted = row.clean_counted = False
+                row.notes.append("containers nested too deep (--max-depth)")
+                rows = [row]
+            else:
+                rows = CONTAINERS[kind](src, opts, row)
             if not rows:
                 row.category, row.method = "archive", "empty archive"
                 rows = [row]
@@ -114,6 +128,8 @@ def scan(src: Source, opts: Options) -> list[Row]:
             rows = [row]
     except Exception as e:
         rows = [_fallback(src, row, opts, e)]
+    if capture_note:
+        rows[0].notes.append(capture_note)
     if rows[0] is row and not row.checksum:
         try:
             checksum = hashlib.sha256()

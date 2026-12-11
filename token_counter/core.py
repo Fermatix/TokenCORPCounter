@@ -17,6 +17,8 @@ class Options:
     max_member_bytes: int = 2 << 30
     languages: bool = False
     languages_only: bool = False
+    figma: bool = False
+    figma_staging: str = ""
 
     def __post_init__(self) -> None:
         if self.languages_only:
@@ -34,6 +36,7 @@ class Source:
     data: bytes | None = None
     depth: int = 0
     attachment: bool = False
+    figma_json: bool = False
 
     @classmethod
     def from_file(cls, file: Path, display: str) -> Source:

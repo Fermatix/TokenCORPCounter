@@ -4,15 +4,15 @@ venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
-
+tests/
 # IDE and tooling
 .idea/
 .vscode/
 .claude/
-
-# Local tests and generated reports
-tests/
+./tests
+# Generated reports
 token_report.*
+language_report.*
 *.egg-info/
 
 # OS junk

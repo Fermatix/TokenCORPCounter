@@ -6,6 +6,7 @@ import csv
 import json
 from collections import Counter, defaultdict
 from functools import lru_cache
+from math import ceil
 from pathlib import Path
 
 from .core import Row
@@ -77,6 +78,10 @@ def source_of(path: str) -> str:
 
 def _short_path(path: str) -> str:
     """Last directory and filename for the spreadsheet's file column."""
+    if "!/" in path:
+        archive, member = path.replace("\\", "/").split("!/", 1)
+        # Preserve the hierarchy inside archives so every file can be located.
+        return _short_path(archive) + "!/" + member
     parts = [part for part in path.replace("\\", "/").split("/") if part]
     return "/".join(parts[-2:])
 
@@ -165,7 +170,8 @@ def _files_total(total: dict, language_columns: list[str]) -> dict:
 
 
 def write_report(rows: list[Row], out: Path, with_base64: bool, *,
-                 with_languages: bool | None = None, languages_only: bool = False, with_files: bool = True) -> None:
+                 with_languages: bool | None = None, languages_only: bool = False, with_files: bool = True,
+                 figma: list[dict] | None = None) -> None:
     mark_duplicates(rows)
     if with_languages is None:
         with_languages = any(row.language_counts is not None for row in rows)
@@ -192,12 +198,21 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
             payload.update(languages=language_table, language_method=language_method)
             for row, record in zip(rows, payload["files"]):
                 record["language_counts"] = row.language_counts or {}
+        if figma is not None:
+            payload["figma"] = figma
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     elif suffix == ".md":
-        out.write_text(_markdown(records if with_files else [], sources, categories, columns, summary_columns,
-                                 language_table, language_method, definitions, languages_only), encoding="utf-8")
+        text = _markdown(records if with_files else [], sources, categories, columns, summary_columns,
+                         language_table, language_method, definitions, languages_only)
+        if figma is not None:
+            from .figma import FIGMA_COLUMNS, FIGMA_HEADERS
+
+            text += "\n## Figma\n\n" + _md_table(FIGMA_HEADERS, [
+                [r.get(c) if r.get(c) is not None else "неизвестно" for c in FIGMA_COLUMNS] for r in figma]) + "\n"
+        out.write_text(text, encoding="utf-8")
     elif suffix == ".xlsx":
-        _write_xlsx(records if with_files else [], sources, categories, columns, summary_columns, out, language_table, language_method)
+        _write_xlsx(records if with_files else [], sources, categories, columns, summary_columns, out,
+                    language_table, language_method, figma)
     else:
         # A CSV holds one table, so it gets the files; utf-8-sig so Excel opens non-ASCII paths correctly
         with out.open("w", newline="", encoding="utf-8-sig") as f:
@@ -205,6 +220,15 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
             writer.writeheader()
             writer.writerows(records if with_files else [])
             writer.writerow(_files_total(sources[1], language_columns))
+        if figma is not None:
+            from .figma import FIGMA_COLUMNS
+
+            # CSV has one table: keep all file rows and write Figma passports beside it.
+            with out.with_name(out.stem + ".figma.csv").open("w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.DictWriter(f, fieldnames=FIGMA_COLUMNS, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows({**r, "people_count": r["people_count"] if r["people_count"] is not None
+                                  else "неизвестно"} for r in figma)
 
 
 @lru_cache(maxsize=2)
@@ -214,9 +238,10 @@ def _xlsx_font(bold: bool):
     return Font(name="Arial", size=10, bold=bold)
 
 
-def _append_xlsx(ws, values, header: bool = False, total: bool = False, columns=()) -> None:
+def _append_xlsx(ws, values, header: bool = False, total: bool = False, columns=(), wrap: bool = False) -> None:
     from openpyxl.cell import WriteOnlyCell
     from openpyxl.comments import Comment
+    from openpyxl.styles import Alignment
 
     cells = []
     for index, value in enumerate(values):
@@ -224,6 +249,8 @@ def _append_xlsx(ws, values, header: bool = False, total: bool = False, columns=
         if isinstance(value, str):
             cell.data_type = "s"  # Paths and notes are literal data, even when they start with '='.
         cell.font = _xlsx_font(header or total)
+        if wrap:
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             column = columns[index] if columns else ""
             cell.number_format = '0.00"%"' if column.endswith("_percent") or column == "percent" else "#,##0"
@@ -243,7 +270,7 @@ def _summary_sheet(ws, by: str, summary: list[dict], total: dict, summary_column
 
 
 def _write_xlsx(records, sources, categories, columns, summary_columns, out: Path,
-                language_table, language_method) -> None:
+                language_table, language_method, figma=None) -> None:
     from openpyxl import Workbook
     from openpyxl.utils import get_column_letter
 
@@ -285,6 +312,23 @@ def _write_xlsx(records, sources, categories, columns, summary_columns, out: Pat
             if isinstance(value, dict):
                 value = ", ".join(f"{code}: {name}" for code, name in sorted(value.items()))
             _append_xlsx(ws, [key, value])
+    if figma is not None:
+        from .figma import FIGMA_COLUMNS, FIGMA_HEADERS
+
+        ws = wb.create_sheet("figma")
+        ws.freeze_panes = "B2"
+        widths = (50, 80, 55, 60, 90, 22)
+        for index, width in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(index)].width = width
+        ws.row_dimensions[1].height = 30
+        _append_xlsx(ws, FIGMA_HEADERS, header=True, wrap=True)
+        for index, record in enumerate(figma, 2):
+            values = [record.get(c) if record.get(c) is not None else "неизвестно" for c in FIGMA_COLUMNS]
+            lines = max(sum(max(1, ceil(len(line) / (width - 2))) for line in str(value).split("\n"))
+                        for value, width in zip(values, widths))
+            ws.row_dimensions[index].height = min(409, max(45, lines * 14 + 8))
+            _append_xlsx(ws, values, wrap=True)
+        ws.auto_filter.ref = f"A1:F{len(figma) + 1}"
     wb.save(out)
 
 

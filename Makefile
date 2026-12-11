@@ -1,38 +1,45 @@
+ifeq ($(OS),Windows_NT)
+PYTHON ?= python
+PY := .venv/Scripts/python.exe
+else
 PYTHON ?= python3
+PY := .venv/bin/python
+endif
 VENV := .venv
-PY := $(VENV)/bin/python
 out ?= token_report.xlsx
 
-.PHONY: help setup check-setup count languages test
+.PHONY: help setup setup-figma setup-figma-native check-setup count figma languages test
 
 help:
 	@echo "make setup                      install dependencies and cache the tokenizer for offline analysis"
 	@echo "make count path=DIR [out=FILE]  count tokens for a folder or file (default out: $(out))"
 	@echo "                                extra flags: args=\"--base64 --exclude '*.log'\""
 	@echo "make languages path=DIR        count language shares locally (default out: language_report.xlsx)"
+	@echo "make setup-figma                prepare optional local vision model and native .fig renderer"
+	@echo "make figma path=DIR             prepare missing Figma tools/model once, then count and analyze locally"
 	@echo "make test                       run the test suite"
 
-$(PY):
-	$(PYTHON) -m venv $(VENV)
+setup:
+	$(PYTHON) tools/setup.py base
 
-$(VENV)/.installed: requirements.txt | $(PY)
-	$(PY) -m pip install -q -r requirements.txt
-	@touch $@
+setup-figma: check-setup
+	$(PYTHON) tools/setup.py figma
 
-setup: $(VENV)/.installed
-	$(PY) -c 'from token_counter.tokens import prepare_encoding; prepare_encoding()'
+setup-figma-native:
+	$(PYTHON) tools/setup.py native
 
 check-setup:
-	@test -x "$(PY)" && test -f "$(VENV)/.installed" || { echo "Run make setup once before offline analysis." >&2; exit 2; }
+	@$(PYTHON) tools/setup.py check
 
 count: check-setup
-	@test -n "$(path)" || { echo "usage: make count path=/folder/or/file [out=report.xlsx] [args=\"--base64\"]" >&2; exit 2; }
 	$(PY) token_counter --path "$(path)" --out "$(out)" $(args)
+
+figma: override args += --figma
+figma: count
 
 languages: out = language_report.xlsx
 languages: check-setup
-	@test -n "$(path)" || { echo "usage: make languages path=/folder/or/file [out=report.xlsx] [args=\"--exclude '*.log'\"]" >&2; exit 2; }
 	$(PY) token_counter --path "$(path)" --out "$(out)" --languages-only $(args)
 
-test: setup
+test: check-setup
 	$(PY) -m unittest discover -s tests -v

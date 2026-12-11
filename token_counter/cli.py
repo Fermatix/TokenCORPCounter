@@ -7,6 +7,7 @@ import fnmatch
 import logging
 import os
 import sys
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from multiprocessing import get_context
@@ -19,6 +20,12 @@ from .report import print_summary, write_report
 from .scanner import scan
 
 
+def _input_path(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("input path must not be empty")
+    return Path(value)
+
+
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="token_counter",
@@ -26,7 +33,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "text, JSON/JSONL, spreadsheets, documents, PDF, images, archives and e-mail. "
         "Audio, video and other binaries are listed in the report with zero tokens.",
     )
-    p.add_argument("--path", required=True, type=Path, help="folder (walked recursively) or a single file")
+    p.add_argument("--path", required=True, type=_input_path, help="folder (walked recursively) or a single file")
     p.add_argument("--out", type=Path, help="report file: .xlsx, .csv, .json or .md; a folder uses the default report name")
     language_flags = p.add_mutually_exclusive_group()
     language_flags.add_argument("--no-languages", dest="languages", action="store_false", default=True,
@@ -46,10 +53,22 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="do not extract archive members larger than N MB (zip bomb guard)")
     p.add_argument("--no-files", dest="files", action="store_false", default=True,
                    help="leave per-file rows out of the report (totals by source and category only)")
+    p.add_argument("--figma", action="store_true", help="analyze Figma locally; install missing tools/model on first use")
+    p.add_argument("--figma-model", type=Path, help="existing local vision-model directory (default: download to cache on first --figma)")
+    p.add_argument("--figma-device", choices=["auto", "cpu", "cuda", "mps"], default="auto",
+                   help="local Figma inference device (default: auto)")
+    p.add_argument("--figma-max-screens", type=int, default=12,
+                   help="maximum visually analyzed screens per Figma export (default: 12; coverage is reported)")
     p.add_argument("--top", type=int, default=25, help="how many of the heaviest files and sources to show in the console")
     args = p.parse_args(argv)
     if args.languages_only and args.base64:
         p.error("--base64 cannot be combined with --languages-only")
+    if args.languages_only and args.figma:
+        p.error("--figma cannot be combined with --languages-only")
+    if not args.figma and (args.figma_model or args.figma_device != "auto" or args.figma_max_screens != 12):
+        p.error("Figma options require --figma")
+    if args.figma_max_screens < 1:
+        p.error("--figma-max-screens must be positive")
     return args
 
 
@@ -67,6 +86,7 @@ def iter_files(root: Path, patterns: list[str], skip: set[Path]):
         dirnames[:] = sorted(
             d for d in dirnames
             if d != "__MACOSX" and not _excluded((base / d).relative_to(root).as_posix(), patterns)
+            and (base / d).resolve() not in skip
         )
         for name in sorted(filenames):
             file = base / name
@@ -113,10 +133,31 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Failed to load local language models: {e}. Run make setup to install dependencies.", file=sys.stderr)
         return 1
 
+    if args.figma:
+        from .figma_setup import FigmaSetupError, prepare_figma
+
+        try:
+            args.figma_model = prepare_figma(args.figma_model)
+        except FigmaSetupError as error:
+            print(f"Figma: {error} Продолжаю подсчёт; недоступный визуальный анализ будет отмечен в отчёте.",
+                  file=sys.stderr, flush=True)
+        with tempfile.TemporaryDirectory(prefix="token_counter_figma_") as staging:
+            return _run(args, root, out, staging)
+    return _run(args, root, out)
+
+
+def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = "") -> int:
     opts = Options(image_detail=args.image_detail, base64=args.base64,
                    max_member_bytes=args.max_member_mb << 20,
-                   languages=args.languages, languages_only=args.languages_only)
+                   languages=args.languages, languages_only=args.languages_only,
+                   figma=args.figma, figma_staging=staging)
     skip = {out.resolve()} if out else set()
+    if args.figma:
+        from .figma_model import cache_root, default_model_path
+
+        skip.update({cache_root().resolve(), (args.figma_model or default_model_path()).expanduser().resolve()})
+        if out and out.suffix.lower() not in {".json", ".md", ".xlsx"}:
+            skip.add(out.with_name(out.stem + ".figma.csv").resolve())
     files = list(iter_files(root, args.exclude, skip))
     if not files:
         print("No files found.", file=sys.stderr)
@@ -140,10 +181,24 @@ def main(argv: list[str] | None = None) -> int:
         print("\r\033[K", end="", file=sys.stderr)
 
     rows = [row for file_rows in results for row in file_rows]
+    figma_reports = None
+    if args.figma:
+        from .figma import analyze_staged
+
+        print("Figma: analyzing collected local exports…", file=sys.stderr, flush=True)
+        figma_reports = analyze_staged(Path(staging), model_path=args.figma_model, device=args.figma_device,
+                                       max_screens=args.figma_max_screens)
+        if not figma_reports:
+            print("Figma: no supported exports found (expected .fig or Figma scene JSON).")
+        for report in figma_reports:
+            people = report["people_count"] if report["people_count"] is not None else "неизвестно"
+            print(f"\nFigma: {report['file']} [{report['status']}]\n{report['product']}\n"
+                  f"{report['volume']}\n{report['complexity']}\nКоличество людей: {people}\n"
+                  f"{report['visual_assessment']}")
     print_summary(rows, top=args.top, with_languages=args.languages, languages_only=args.languages_only)
     print(f"Files: {len(files)}, report rows: {len(rows)}, time: {time.monotonic() - started:.1f} s")
     if out is not None:
         write_report(rows, out, with_base64=args.base64, with_languages=args.languages,
-                     languages_only=args.languages_only, with_files=args.files)
+                     languages_only=args.languages_only, with_files=args.files, figma=figma_reports)
         print(f"Report: {out}")
     return 0

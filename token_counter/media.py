@@ -96,7 +96,8 @@ def count_text_file(src: Source, row: Row, opts: Options) -> None:
         with src.open() as f:
             if src.ext in {".json", ".jsonl", ".ndjson", ".ipynb", ".geojson"}:
                 stream = f if enc == "utf-8" else _UTF8JSONStream(f, enc)
-                clean.count_json(stream, content, slack="slack" in parts, figma="figma" in parts)
+                clean.count_json(stream, content, slack="slack" in parts,
+                                 figma="figma" in parts or (opts.figma and src.figma_json))
             elif src.ext in {".xml", ".svg"}:
                 clean.count_xml(f, content)
             else:

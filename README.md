@@ -6,7 +6,31 @@ make count path="/path/to/files"
 make languages path="/path/to/files"
 ```
 
-Run `make setup` once with internet access: it creates `.venv`, installs the dependencies (Python 3.10+), and caches the tokenizer vocabulary. Language models ship inside the Lingua package. File analysis then runs locally without network access. The analysis commands never install packages or download models/vocabularies; a missing tokenizer cache produces an error asking you to run `make setup`.
+Run `make setup` once with internet access: it creates `.venv`, installs the dependencies (Python 3.10+), and caches the tokenizer vocabulary. Language models ship inside the Lingua package. File analysis then runs locally without network access. Normal counting never installs packages or downloads models/vocabularies; a missing tokenizer cache produces an error asking you to run `make setup`. Optional `--figma` prepares its missing tools and model automatically before local inference, as described below.
+
+## Figma analysis (optional)
+
+The normal command keeps its existing behavior. Enable the separate hybrid mode with `--figma`:
+
+```bash
+make setup
+make count path="/path/to/files" args="--figma"
+# Equivalent shortcut:
+make figma path="/path/to/files"
+```
+
+On the first `--figma` run, missing dependencies from `requirements-figma.txt` (including PyTorch and Torchvision) are installed in the running Python environment, the public Qwen3-VL-4B-Instruct weights (about **8.3 GiB**) are downloaded to the user's cache, and the native renderer is prepared if Node.js/npm is available. These preparation steps require internet access; no documents, images or scene contents are sent to a service. Subsequent runs reuse the installed tools and complete local model without contacting package or model servers. Shard presence and lengths are checked so an interrupted download is retried rather than mistaken for a ready model. `make setup-figma` remains available to prepare everything ahead of time, for example before working offline. Torchvision is required by the model's processor even for still images. The model requires several GB of disk and memory. For Figma vision, Python 3.12 is recommended. Native `.fig` support requires Node.js **22+**; install it and run `make setup-figma-native` if it was absent during setup. These optional dependencies are not needed for normal counting.
+
+### macOS and Windows
+
+The inference backend is PyTorch/Transformers on both systems: CPU, CUDA on supported hardware, or MPS on supported Macs. `auto` selects CUDA, then MPS, then CPU. Choose explicitly with `args="--figma --figma-device cpu"`. Accelerator support depends on the installed PyTorch build. The Windows Makefile selects `.venv/Scripts/python.exe`; GNU Make is optional, because the same commands can be run in PowerShell:
+
+```powershell
+python tools/setup.py base
+.\.venv\Scripts\python.exe -m token_counter --path "C:\Data" --out "C:\Reports\tokens.xlsx" --figma
+```
+
+To download the reference model to a different directory ahead of time, use `python tools/setup.py figma --model-dir PATH`, then pass `--figma-model PATH` during analysis. An existing compatible local Transformers vision model can also be supplied this way; remote model IDs are not accepted. An explicit `--figma-model` path or `TOKEN_COUNTER_FIGMA_MODEL` override must already contain a complete model; automatic preparation never writes reference weights over a custom choice. Without an override, missing reference weights are downloaded automatically. The 50-sample integration run uses a real local model on macOS/MPS; an actual Windows run has not yet been performed.
 
 `make count` writes `token_report.xlsx` with tokens and language percentages. `make languages` writes `language_report.xlsx` and skips token counting completely; it does not need the tokenizer vocabulary. Override the output with `out=` and pass extra flags with `args=`:
 
@@ -47,11 +71,19 @@ Quote paths that contain spaces or non-ASCII characters. The report format is ta
 The `.xlsx` report has four sheets (three with `--no-languages`):
 
 1. `sources` — totals per source. A source is each folder or file directly inside `--path`; an archive in the root counts as one source with everything inside it.
-2. `files` — every file, including archive members and e-mail attachments. The `file` column shows only the last directory and filename (`dir/file.txt`).
+2. `files` — every file, including archive members and e-mail attachments. Ordinary file paths show the last directory and filename (`dir/file.txt`). Archive members retain the archive name and complete internal hierarchy (`archive.zip!/project/docs/file.txt`, including nested archives).
 3. `categories` — totals per file type: text, pdf, image, media and so on.
 4. `languages` — total letters and percentages for each detected language, plus the method, thresholds, model version and supported languages.
 
 `.json` and `.md` contain the same tables; `.csv` holds a single table, so it gets the files. Language columns also appear in the files, sources and categories tables and their totals. `--languages-only` leaves token columns out of all report formats.
+
+### Archive contents
+
+ZIP, TAR, GZIP/BZIP2/XZ, 7z and RAR are traversed recursively. Each member has its own file row, type, token counts and status. Directory names are retained in member paths; directory entries themselves are not token-bearing files. `sources` keeps a separate total for the enclosing source, so file rows are not counted twice. Omit `--no-files` to retain the detailed listing (the default).
+
+An unreadable, encrypted or oversized member gets an explicit uncounted/error row without discarding readable siblings. System metadata files inside archives remain visible as skipped rows. RAR uses `rarfile`; compressed entries additionally require a compatible local backend such as `unrar`, `unar`, `7z` or `bsdtar`. If none is installed, available RAR headers are still listed individually with the extraction failure. The counter does not download tools or guess tokens for unreadable files.
+
+A previously aggregated catalog CSV contains no original file contents. To obtain the full listing, run the counter on the original archive or extracted directory, for example `make count path="/data/basecamp.zip" out="basecamp-files.xlsx"`.
 
 | Column | Meaning |
 |---|---|
