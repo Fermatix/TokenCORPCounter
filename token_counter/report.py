@@ -22,11 +22,13 @@ SUMMARY_COLUMNS = ["files", "attachment_files", "size_bytes", *TOKEN_COLUMNS, "i
                    "errors", "clean_errors", "not_counted", "text_tokens", "total_tokens"]
 DEFINITIONS = {
     "clean_tokens": "Main text without export service fields, JSON keys, HTML/Markdown markup or document metadata. "
-                    "Heuristic extraction; meaningful numbers and business fields remain. Attachments excluded.",
+                    "Heuristic extraction; meaningful numbers and business fields remain. Attachments excluded. "
+                    "Byte-identical copies within a source count once (see duplicate_of).",
     "dirty_tokens": "Main text with service fields and markup. JSON/text is counted verbatim; documents as extracted "
                     "text, tables and metadata. Attachments excluded.",
     "attachment_text_tokens": "Full extracted text of attachment files, including their service fields.",
-    "clean_attachment_text_tokens": "Attachment text after removing service fields and markup.",
+    "clean_attachment_text_tokens": "Attachment text after removing service fields and markup. "
+                                    "Byte-identical copies within a source count once.",
     "image_tokens": "GPT-4o vision estimate for standalone and embedded images: low=85; high=85+170 per "
                     "512px tile after fitting within 2048px and limiting the short side to 768px. "
                     "Round down the long side when limiting the short side. No enlargement. "
@@ -35,9 +37,11 @@ DEFINITIONS = {
     "base64_tokens": "o200k_base tokens in the locally encoded raw bytes of each reported file. "
                      "A separate string estimate, excluded from all text, image and attachment totals.",
     "attachment_tokens": "attachment_text_tokens + image_tokens. Image cost is added exactly once.",
-    "clean_with_attachments": "clean_tokens + clean_attachment_text_tokens + image_tokens.",
+    "clean_with_attachments": "clean_tokens + clean_attachment_text_tokens + image_tokens, "
+                              "without byte-identical copies within each source.",
     "dirty_with_attachments": "dirty_tokens + attachment_tokens; the complete counted input, including duplicates.",
-    "unique_clean_with_attachments": "clean_with_attachments after removing byte-identical files within each source. "
+    "unique_clean_with_attachments": "Same as clean_with_attachments (kept for compatibility): byte-identical files "
+                                     "within each source counted once. "
                                      "Compared within the same content type and main/attachment role. Different "
                                      "JSON/Markdown representations of the same records remain distinct.",
     "duplicate_tokens": "dirty_with_attachments belonging to byte-identical copies within the same source. "
@@ -102,14 +106,17 @@ def mark_duplicates(rows: list[Row]) -> None:
 
 
 def _token_record(row: Row) -> dict:
+    # Clean counts exclude byte-identical copies; dirty counts keep every file verbatim.
+    dup = bool(row.duplicate_of)
     return {
-        "clean_tokens": row.clean_tokens, "dirty_tokens": row.dirty_tokens,
-        "clean_attachment_text_tokens": row.clean_attachment_text_tokens,
+        "clean_tokens": 0 if dup else row.clean_tokens, "dirty_tokens": row.dirty_tokens,
+        "clean_attachment_text_tokens": 0 if dup else row.clean_attachment_text_tokens,
         "attachment_text_tokens": row.attachment_text_tokens, "image_tokens": row.image_tokens,
-        "attachment_tokens": row.attachment_tokens, "clean_with_attachments": row.clean_with_attachments,
+        "attachment_tokens": row.attachment_tokens,
+        "clean_with_attachments": 0 if dup else row.clean_with_attachments,
         "dirty_with_attachments": row.dirty_with_attachments,
-        "unique_clean_with_attachments": 0 if row.duplicate_of else row.clean_with_attachments,
-        "duplicate_tokens": row.total_tokens if row.duplicate_of else 0,
+        "unique_clean_with_attachments": 0 if dup else row.clean_with_attachments,
+        "duplicate_tokens": row.total_tokens if dup else 0,
     }
 
 

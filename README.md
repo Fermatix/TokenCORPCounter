@@ -87,15 +87,15 @@ A previously aggregated catalog CSV contains no original file contents. To obtai
 
 | Column | Meaning |
 |---|---|
-| `clean_tokens` | main content without export service fields or markup; excludes attachments |
+| `clean_tokens` | main content without export service fields or markup; excludes attachments and byte-identical copies |
 | `dirty_tokens` | full main text, including service fields and markup; excludes attachments |
-| `clean_attachment_text_tokens` | clean text extracted from attachment files |
+| `clean_attachment_text_tokens` | clean text extracted from attachment files, without byte-identical copies |
 | `attachment_text_tokens` | full text extracted from attachment files |
 | `image_tokens` | estimated vision tokens of standalone and embedded images |
 | `attachment_tokens` | `attachment_text_tokens + image_tokens` |
-| `clean_with_attachments` | `clean_tokens + clean_attachment_text_tokens + image_tokens` |
+| `clean_with_attachments` | `clean_tokens + clean_attachment_text_tokens + image_tokens` without byte-identical copies within each source, content type and main/attachment role; `dirty_*` keep the copies |
 | `dirty_with_attachments` | `dirty_tokens + attachment_tokens`, including duplicates |
-| `unique_clean_with_attachments` | clean total after excluding byte-identical copies within each source, content type and main/attachment role |
+| `unique_clean_with_attachments` | same as `clean_with_attachments`, kept for compatibility |
 | `duplicate_tokens` | full tokens of those copies, already included in the full total; do not add again |
 | `duplicate_of` | path of the first identical file; available on the `files` sheet |
 | `errors` | files whose contents could not be read |
