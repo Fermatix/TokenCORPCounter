@@ -6,7 +6,7 @@ make count path="/path/to/files"
 make languages path="/path/to/files"
 ```
 
-Run `make setup` once with internet access: it creates `.venv`, installs the dependencies (Python 3.10+), and caches the tokenizer vocabulary. Language models ship inside the Lingua package. File analysis then runs locally without network access. Normal counting never installs packages or downloads models/vocabularies; a missing tokenizer cache produces an error asking you to run `make setup`. Optional `--figma` prepares its missing tools and model automatically before local inference, as described below.
+Run `make setup` once with internet access: it creates `.venv`, installs the dependencies (Python 3.10+), and caches the tokenizer vocabulary in `~/.cache/tiktoken` (or `TIKTOKEN_CACHE_DIR` if set; not the temp folder, which the OS purges). Language models ship inside the Lingua package. File analysis then runs locally without network access. Normal counting never installs packages or downloads models/vocabularies; a missing tokenizer cache produces an error asking you to run `make setup`. Optional `--figma` prepares its missing tools and model automatically before local inference, as described below.
 
 ## Figma analysis (optional)
 
