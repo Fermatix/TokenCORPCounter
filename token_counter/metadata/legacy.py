@@ -1,0 +1,950 @@
+"""Metadata of other exports: Slack, Telegram, Discord, Mattermost bulk, Jira/YouTrack JSON and XML,
+Redmine, Confluence XML/JSON, Trello board JSON, Close, Intercom, Figma JSON and e-mail.
+
+Formats are recognized by the structure of their records, never by file or company names.
+JSON is streamed with ijson: record collections (messages, issues, cards, ...) are walked
+item by item, only single records are built in memory. JSON Lines are parsed line by line.
+XML exports (Jira entity-engine, Confluence hibernate-generic) are streamed with expat and
+only the selected top-level records are built.
+"""
+
+from __future__ import annotations
+
+import io
+import re
+from email import policy
+from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
+from xml.etree.ElementTree import TreeBuilder
+from xml.parsers import expat
+
+from ..core import Source
+from .facts import Facts
+
+# Entities each record family measures. A recognized record marks all of them as measured
+# (count 0), so the table shows 0 instead of "not measured" when, for example, no replies exist.
+_CHAT = ("channel", "message", "thread", "reply", "message_author", "message_file")
+_TASK = ("project", "task", "task_comment", "task_assignee", "task_author", "task_attachment")
+_WIKI = ("document", "doc_comment", "doc_author", "doc_attachment")
+
+_BOM = b"\xef\xbb\xbf"
+_OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_MAX_DEPTH = 64
+_MAX_BUILD = 2_000_000  # JSON events per built record; larger values are skipped, not kept
+_MAX_LINE = 64 << 20  # one JSON Lines row
+_MAX_DEFERRED = 65536  # Telegram messages waiting for a chat ID declared after them
+_DAILY = re.compile(r"^(.+)/\d{4}-\d{2}-\d{2}\.json$", re.I)
+
+# Keys whose array values are record collections: streamed item by item.
+_COLLECTIONS = frozenset((
+    "messages", "posts", "chats", "left_chats", "list", "issues", "rows", "results", "result",
+    "data", "items", "records", "cards", "lists", "actions", "conversations",
+))
+# Keys whose object values are envelopes around collections: streamed as well.
+_WRAPPERS = frozenset(("chats", "left_chats", "result", "results", "issue"))
+_TRELLO = frozenset(("cards", "lists", "actions"))
+
+# Slack subtypes that are channel service events, not messages.
+_SLACK_SERVICE = frozenset((
+    "channel_join", "channel_leave", "channel_topic", "channel_purpose", "channel_name",
+    "channel_archive", "channel_unarchive", "group_join", "group_leave", "group_topic",
+    "group_purpose", "group_name", "group_archive", "group_unarchive", "pinned_item",
+    "unpinned_item", "bot_add", "bot_remove",
+))
+# Discord system messages: DiscordChatExporter kinds and API message types.
+_DISCORD_SYSTEM = frozenset((
+    "RecipientAdd", "RecipientRemove", "Call", "ChannelNameChange", "ChannelIconChange",
+    "ChannelPinnedMessage", "GuildMemberJoin", "ThreadCreated",
+))
+_DISCORD_USER_TYPES = frozenset((0, 19, 20, 23))
+_TRELLO_CREATE = frozenset(("createCard", "copyCard", "convertToCardFromCheckItem", "emailCard"))
+_MAIL_KEYS = frozenset((
+    "mailbox", "email_datetime", "direction", "sender", "recipient", "cc", "subject",
+    "body_main", "body_quoted", "has_attachments",
+))
+_MESSAGE_ID = re.compile(r"<([^<>\s\x00-\x1f]{1,998})>")
+
+
+# --- small helpers -------------------------------------------------------------------------
+
+def _get(row, *keys):
+    if isinstance(row, dict):
+        for key in keys:
+            value = row.get(key)
+            if value is not None and value != "":
+                return value
+    return None
+
+
+def _id(value):
+    """ID of a record or reference: a scalar, or the first ID-like key of an object."""
+    if isinstance(value, dict):
+        value = _get(value, "id", "accountId", "key", "idReadable", "login")
+    if type(value) in (str, int):
+        return str(value).strip() or None
+    return None
+
+
+def _person(value):
+    """Person ID: a scalar or a user object from any of the supported trackers and chats."""
+    if isinstance(value, dict):
+        value = _get(value, "id", "accountId", "key", "login", "username", "name", "emailAddress", "email")
+    if type(value) in (str, int):
+        return str(value).strip() or None
+    return None
+
+
+def _rows(items):
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict):
+                yield item
+
+
+def _length(items) -> int:
+    return len(items) if isinstance(items, list) else 0
+
+
+def _measure(facts: Facts, platform: str, entities) -> None:
+    counts = facts.counts
+    for entity in entities:
+        if (platform, entity) not in counts:
+            facts.count(platform, entity, 0)
+
+
+def _attachments(f: Facts, platform: str, entity: str, items, owner) -> None:
+    """Attachment records by ID; without an ID, by position within their owning record."""
+    if not isinstance(items, list):
+        return
+    for index, item in enumerate(items):
+        ident = _id(item) if isinstance(item, dict) else None
+        if ident is not None:
+            f.unique(platform, entity, ident)
+        elif owner is not None:
+            f.unique(platform, entity, f"{owner}#{index}")
+        else:
+            f.count(platform, entity)
+
+
+class _Env:
+    """An object being streamed: fields seen so far and records waiting for its late fields."""
+
+    __slots__ = ("row", "late", "discord", "trello")
+
+    def __init__(self, row: dict):
+        self.row = row
+        self.late: list | None = None  # Telegram (message, parent) pairs before the chat ID
+        self.discord = False  # Discord messages that take the channel from this envelope
+        self.trello = False  # Trello cards without idBoard
+
+
+class _Ctx:
+    def __init__(self, facts: Facts, daily: str | None = None):
+        self.facts = facts
+        self.daily = daily
+        self.recognized = False
+
+
+# --- chats ---------------------------------------------------------------------------------
+
+def _unaddressed(f: Facts, platform: str, parent, files: int) -> None:
+    f.count(platform, "message")
+    if parent is not None:
+        f.count(platform, "reply")
+    f.count(platform, "message_file", files)
+
+
+def _address(f: Facts, platform: str, channel, message, parent, files: int, scoped: bool) -> None:
+    """Record a message by its key; a repeated message (also its replies and files) counts once."""
+    if channel is not None:
+        f.unique(platform, "channel", channel)
+    if message is None:
+        _unaddressed(f, platform, parent, files)
+        if parent is not None and (channel is not None or not scoped):
+            f.unique(platform, "thread", f"{channel}/{parent}" if scoped else parent)
+        return
+    key = f"{channel}/{message}" if scoped else message
+    f.unique(platform, "message", key)
+    for index in range(files):
+        f.unique(platform, "message_file", f"{key}#{index}")
+    if parent is not None:
+        f.unique(platform, "reply", key)
+        f.unique(platform, "thread", f"{channel}/{parent}" if scoped else parent)
+
+
+def _chat(ctx: _Ctx, platform, message, channel, author, timestamp, files, parent, env=None) -> None:
+    """One message. Slack timestamps and Telegram IDs are unique only within their channel."""
+    f = ctx.facts
+    _measure(f, platform, _CHAT)
+    f.unique(platform, "message_author", _person(author))
+    f.created(timestamp)
+    if parent == message:
+        parent = None
+    scoped = platform in ("slack", "telegram")
+    if scoped and channel is None:
+        if env is not None and env.late is not None and len(env.late) < _MAX_DEFERRED:
+            env.late.append((message, parent, files))
+            return
+        _unaddressed(f, platform, parent, files)  # without its channel the ID is not addressable
+        return
+    _address(f, platform, channel, message, parent, files, scoped)
+
+
+def _slack(ctx: _Ctx, r: dict, env) -> bool:
+    if r.get("type") != "message" or "ts" not in r:
+        return False
+    if r.get("subtype") in _SLACK_SERVICE:
+        _measure(ctx.facts, "slack", _CHAT)
+        return True
+    channel = _id(_get(r, "channel", "channel_id")) or ctx.daily
+    files = _length(r.get("files")) or (1 if isinstance(r.get("file"), dict) else 0)
+    _chat(ctx, "slack", _id(r["ts"]), channel, r.get("user"), r["ts"], files, _id(r.get("thread_ts")))
+    return True
+
+
+def _telegram(ctx: _Ctx, r: dict, env) -> bool:
+    if not (("date_unixtime" in r or ("date" in r and ("from_id" in r or "actor_id" in r)))
+            and r.get("type") in ("message", "service")):
+        return False
+    if r["type"] == "service":  # joins, pins, calls and other service events are not messages
+        _measure(ctx.facts, "telegram", _CHAT)
+        return True
+    envelope = env.row if env is not None else {}
+    channel = _id(r.get("chat_id")) or _id(envelope.get("id"))
+    files = {v for v in (r.get("file"), r.get("photo")) if isinstance(v, str) and v.strip()}
+    _chat(ctx, "telegram", _id(r.get("id")), channel, r.get("from_id"), _get(r, "date_unixtime", "date"),
+          len(files), _id(r.get("reply_to_message_id")), env)
+    return True
+
+
+def _discord(ctx: _Ctx, r: dict, env, key) -> bool:
+    if "id" not in r or "author" not in r:
+        return False
+    envelope = env.row if env is not None else {}
+    timestamped = "timestamp" in r and (
+        "channel_id" in r or ("content" in r and ("channel" in envelope or key == "messages")))
+    dated = "created_at" in r and "content" in r and "attachments" in r and ("embeds" in r or "reply_to" in r)
+    if not (timestamped or dated):
+        return False
+    kind = r.get("type")
+    if kind in _DISCORD_SYSTEM or (type(kind) is int and kind not in _DISCORD_USER_TYPES):
+        _measure(ctx.facts, "discord", _CHAT)
+        return True
+    parent = _get(_get(r, "message_reference", "reference"), "message_id", "messageId")
+    if parent is None:
+        parent = r.get("reply_to")
+    channel = _id(r.get("channel_id"))
+    if channel is None:
+        channel = _id(envelope.get("channel"))
+        if channel is None and env is not None:
+            env.discord = True  # DiscordChatExporter may write the channel after the messages
+    _chat(ctx, "discord", _id(r["id"]), channel, r["author"], _get(r, "timestamp", "created_at"),
+          _length(r.get("attachments")), _id(parent))
+    return True
+
+
+def _mattermost(ctx: _Ctx, r: dict) -> bool:
+    if not ("id" in r and "message" in r and any(k in r for k in ("userid", "user_id", "userId"))
+            and any(k in r for k in ("channelid", "channel_id", "channelId", "rootid", "root_id", "rootId",
+                                     "createat", "create_at", "createAt"))):
+        return False
+    if isinstance(r.get("type"), str) and r["type"].startswith("system_"):
+        _measure(ctx.facts, "mattermost", _CHAT)
+        return True
+    _chat(ctx, "mattermost", _id(r["id"]), _id(_get(r, "channelid", "channel_id", "channelId")),
+          _get(r, "userid", "user_id", "userId"), _get(r, "createat", "create_at", "createAt"),
+          _length(_get(r, "fileids", "file_ids", "fileIds", "files")), _id(_get(r, "rootid", "root_id", "rootId")))
+    return True
+
+
+def _mattermost_bulk(ctx: _Ctx, r: dict) -> bool:
+    """mmctl bulk export line: {"type": "post"|"direct_post", "post": {...}} with nested replies.
+
+    Bulk posts carry no IDs; a post is identified by channel, author and creation time,
+    the same fields Mattermost uses to match posts on import.
+    """
+    kind = r.get("type")
+    post = r.get(kind) if kind in ("post", "direct_post") else None
+    if not isinstance(post, dict) or "message" not in post or "user" not in post:
+        return False
+    if kind == "post":
+        channel = f"{post.get('team') or ''}/{post.get('channel') or ''}"
+    else:
+        members = post.get("channel_members")
+        names = sorted(str(m) for m in members if type(m) in (str, int)) if isinstance(members, list) else []
+        channel = "dm:" + ",".join(names)
+
+    def key(item):
+        user, created = _person(item.get("user")), item.get("create_at")
+        return f"{channel}/{user}/{created}" if user is not None and type(created) in (int, str) else None
+
+    root = key(post)
+    _chat(ctx, "mattermost", root, channel, post.get("user"), post.get("create_at"),
+          _length(post.get("attachments")), None)
+    for reply in _rows(post.get("replies")):
+        _chat(ctx, "mattermost", key(reply), channel, reply.get("user"), reply.get("create_at"),
+              _length(reply.get("attachments")), root)
+    return True
+
+
+# --- task trackers -------------------------------------------------------------------------
+
+def _comment(f: Facts, platform: str, comment: dict, author_key=("author",)) -> None:
+    f.record(platform, "task_comment", _id(comment.get("id")))
+    f.unique(platform, "task_author", _person(_get(comment, *author_key)))
+    f.created(_get(comment, "created", "created_on", "createdAt"))
+
+
+def _assignees(f: Facts, platform: str, value) -> None:
+    for person in value if isinstance(value, list) else [value]:
+        person = _person(person)
+        f.unique(platform, "task_assignee", person)
+        f.unique(platform, "task_author", person)
+
+
+def _jira(ctx: _Ctx, row: dict) -> None:
+    f, fields = ctx.facts, row["fields"]
+    _measure(f, "jira", _TASK)
+    f.record("jira", "task", _id(row))
+    f.unique("jira", "project", _id(fields.get("project")))
+    for role in ("reporter", "creator"):
+        f.unique("jira", "task_author", _person(fields.get(role)))
+    _assignees(f, "jira", fields.get("assignee"))
+    f.created(fields.get("created"))
+    _attachments(f, "jira", "task_attachment", fields.get("attachment"), _id(row))
+    comments = _get(fields, "comment", "comments")
+    if isinstance(comments, dict):
+        comments = comments.get("comments")
+    for comment in _rows(comments):
+        _comment(f, "jira", comment)
+
+
+def _youtrack(ctx: _Ctx, row: dict) -> None:
+    f = ctx.facts
+    _measure(f, "youtrack", _TASK)
+    f.record("youtrack", "task", _id(_get(row, "id", "idReadable")))
+    f.unique("youtrack", "project", _id(row.get("project")))
+    f.unique("youtrack", "task_author", _person(row.get("reporter")))
+    _assignees(f, "youtrack", row.get("assignee"))
+    for field in _rows(row.get("customFields")):
+        if field.get("name") in ("Assignee", "Assignees"):
+            _assignees(f, "youtrack", field.get("value"))
+    f.created(row.get("created"))
+    _attachments(f, "youtrack", "task_attachment", row.get("attachments"), _id(_get(row, "id", "idReadable")))
+    for comment in _rows(row.get("comments")):
+        _comment(f, "youtrack", comment)
+
+
+_REDMINE = frozenset(("id", "project", "status", "tracker", "subject", "created_on", "updated_on", "author"))
+
+
+def _redmine(ctx: _Ctx, row: dict) -> bool:
+    if not (isinstance(row.get("journals"), list) and _REDMINE.issubset(row)):
+        return False
+    f = ctx.facts
+    _measure(f, "redmine", _TASK)
+    f.record("redmine", "task", _id(row["id"]))
+    f.unique("redmine", "project", _id(row["project"]))
+    f.unique("redmine", "task_author", _person(row["author"]))
+    _assignees(f, "redmine", row.get("assigned_to"))
+    f.created(row["created_on"])
+    _attachments(f, "redmine", "task_attachment", row.get("attachments"), _id(row["id"]))
+    for journal in _rows(row["journals"]):
+        notes = journal.get("notes")
+        if isinstance(notes, str) and notes.strip():  # journals without notes are field changes
+            f.record("redmine", "task_comment", _id(journal.get("id")))
+            f.unique("redmine", "task_author", _person(journal.get("user")))
+            f.created(journal.get("created_on"))
+    return True
+
+
+def _trello_created(card_id):
+    """Trello IDs are MongoDB ObjectIds: the first 8 hex digits are the creation time."""
+    if isinstance(card_id, str) and re.fullmatch(r"[0-9a-f]{24}", card_id):
+        return int(card_id[:8], 16)
+    return None
+
+
+def _trello(ctx: _Ctx, key: str, item, env: _Env) -> None:
+    if not isinstance(item, dict):
+        return
+    f = ctx.facts
+    if key == "cards" and "idList" in item and "id" in item:
+        ctx.recognized = True
+        _measure(f, "trello", _TASK)
+        f.unique("trello", "task", _id(item["id"]))
+        board = _id(item.get("idBoard"))
+        if board is None:
+            env.trello = True
+        f.unique("trello", "project", board)
+        _assignees(f, "trello", item.get("idMembers") or None)
+        attachments = item.get("attachments")
+        if isinstance(attachments, list):
+            _attachments(f, "trello", "task_attachment", attachments, _id(item["id"]))
+        elif type(_get(item.get("badges"), "attachments")) is int:
+            f.count("trello", "task_attachment", item["badges"]["attachments"])
+        f.created(_trello_created(item["id"]))
+    elif key == "actions" and isinstance(item.get("type"), str) and (
+            "idMemberCreator" in item or "data" in item):
+        kind = item["type"]
+        if kind == "commentCard":
+            ctx.recognized = True
+            _measure(f, "trello", _TASK)
+            f.record("trello", "task_comment", _id(item.get("id")))
+            f.unique("trello", "task_author", _id(item.get("idMemberCreator")))
+            f.created(item.get("date"))
+        elif kind in _TRELLO_CREATE:
+            ctx.recognized = True
+            _measure(f, "trello", _TASK)
+            f.unique("trello", "task_author", _id(item.get("idMemberCreator")))
+
+
+# --- wikis, design, CRM, support, mailbox JSON ---------------------------------------------
+
+_CONFLUENCE_PAGE = frozenset(("id", "spaceId", "authorId", "createdAt", "title", "version", "_links"))
+_CONFLUENCE_PARENTS = ("pageId", "blogPostId", "attachmentId", "customContentId", "parentCommentId")
+
+
+def _confluence_json(ctx: _Ctx, row: dict) -> bool:
+    f = ctx.facts
+    if _CONFLUENCE_PAGE.issubset(row):
+        _measure(f, "confluence", ("document", "doc_author"))
+        f.unique("confluence", "document", _id(row["id"]))
+        f.unique("confluence", "doc_author", _person(row["authorId"]))
+        f.unique("confluence", "doc_author", _person(_get(row["version"], "authorId")))
+        f.created(row["createdAt"])
+        return True
+    if {"id", "version", "body", "_links"}.issubset(row) and any(k in row for k in _CONFLUENCE_PARENTS):
+        _measure(f, "confluence", ("doc_comment", "doc_author"))
+        f.unique("confluence", "doc_comment", _id(row["id"]))
+        version = row["version"]
+        f.unique("confluence", "doc_author", _person(_get(version, "authorId")))
+        f.created(_get(version, "createdAt"))
+        return True
+    return False
+
+
+def _figma_comment_shape(row) -> bool:
+    return (isinstance(row, dict) and {"id", "message", "user", "created_at"}.issubset(row)
+            and any(k in row for k in ("file_key", "client_meta", "order_id")))
+
+
+def _figma_comment(f: Facts, comment: dict) -> None:
+    f.record("figma", "doc_comment", _id(comment.get("id")))
+    f.unique("figma", "doc_author", _person(_get(comment, "user", "author")))
+    f.created(_get(comment, "created_at", "createdAt"))
+
+
+def _figma(ctx: _Ctx, row: dict) -> bool:
+    f = ctx.facts
+    node = row.get("node")
+    if ("schema" in row and isinstance(row.get("comments"), list) and isinstance(node, dict)
+            and {"id", "name", "type", "children"}.issubset(node)):
+        _measure(f, "figma", ("document", "doc_comment", "doc_author"))
+        f.record("figma", "document", _id(_get(row, "file_key", "fileKey", "key")) or _id(node["id"]))
+        f.created(None)  # a design file reports no creation time
+        for comment in _rows(row["comments"]):
+            _figma_comment(f, comment)
+        return True
+    comments = row.get("comments")
+    if isinstance(comments, list) and comments and all(_figma_comment_shape(c) for c in comments):
+        _measure(f, "figma", ("doc_comment", "doc_author"))
+        for comment in comments:
+            _figma_comment(f, comment)
+        return True
+    if _figma_comment_shape(row):
+        _measure(f, "figma", ("doc_comment", "doc_author"))
+        _figma_comment(f, row)
+        return True
+    return False
+
+
+def _mail_json(ctx: _Ctx, row: dict) -> bool:
+    if not _MAIL_KEYS.issubset(row):
+        return False
+    f = ctx.facts
+    f.count("email", "email", 0)
+    f.record("email", "email", _id(_get(row, "message_id", "messageId")))
+    if isinstance(row.get("attachments"), list):
+        _attachments(f, "email", "email_attachment", row["attachments"], None)
+    f.created(row["email_datetime"])
+    return True
+
+
+def _close(ctx: _Ctx, r: dict) -> bool:
+    if "id" not in r or "date_created" not in r:
+        return False
+    f = ctx.facts
+    if isinstance(r.get("contacts"), list):
+        _measure(f, "close", ("lead", "contact"))
+        f.unique("close", "lead", _id(r["id"]))
+        for contact in _rows(r["contacts"]):
+            f.unique("close", "contact", _id(contact.get("id")))
+        f.created(r["date_created"])
+    elif _id(r.get("lead_id")) is not None:
+        if str(r["id"]).startswith("cont_"):  # a contact exported on its own
+            _measure(f, "close", ("contact",))
+            f.unique("close", "contact", _id(r["id"]))
+            return True
+        _measure(f, "close", ("crm_activity",))
+        f.record("close", "crm_activity", _id(r["id"]))
+        f.created(r["date_created"])
+    else:
+        return False
+    return True
+
+
+def _intercom(ctx: _Ctx, row: dict) -> bool:
+    if not isinstance(row.get("conversation_parts"), dict) or not isinstance(row.get("source"), dict):
+        return False
+    f = ctx.facts
+    _measure(f, "intercom", ("conversation",))
+    f.record("intercom", "conversation", _id(row.get("id")))
+    f.created(row.get("created_at"))
+    return True
+
+
+def _issue(ctx: _Ctx, r: dict) -> bool:
+    payload = r.get("payload")
+    if isinstance(payload, dict) and isinstance(payload.get("issue"), dict) and (
+            "entity" in r or "idReadable" in payload["issue"]):
+        fields = dict(payload["issue"])
+        for key in ("comments", "attachments"):
+            if key in payload:
+                fields[key] = payload[key]
+        _youtrack(ctx, fields)
+    elif isinstance(r.get("fields"), dict) and ("key" in r or "id" in r) and (
+            "key" in r or any(k in r["fields"] for k in ("issuetype", "project", "summary"))):
+        _jira(ctx, r)
+    elif "idReadable" in r and any(k in r for k in ("summary", "project", "comments", "customFields")):
+        _youtrack(ctx, r)
+    else:
+        return False
+    return True
+
+
+def _leaf(ctx: _Ctx, row: dict, env: _Env | None, key: str | None) -> bool:
+    """Recognize one record; the first matching format wins."""
+    if (_redmine(ctx, row) or _confluence_json(ctx, row) or _mail_json(ctx, row) or _figma(ctx, row)
+            or _intercom(ctx, row) or _slack(ctx, row, env) or _telegram(ctx, row, env)
+            or _discord(ctx, row, env, key) or _mattermost(ctx, row) or _mattermost_bulk(ctx, row)
+            or _close(ctx, row) or _issue(ctx, row)):
+        ctx.recognized = True
+        return True
+    return False
+
+
+# --- JSON streaming ------------------------------------------------------------------------
+
+class _Walker:
+    """Walk ijson basic events: stream collections and envelopes, build single records."""
+
+    def __init__(self, events, ctx: _Ctx):
+        self.events = events
+        self.next = iter(events).__next__
+        self.ctx = ctx
+
+    def run(self) -> None:
+        event, value = self.next()
+        self.value(event, value, None, None, 0)
+        for _ in self.events:  # raises on trailing data
+            pass
+
+    def value(self, event, value, env, key, depth) -> None:
+        if event == "start_map":
+            self.object(env, key, depth)
+        elif event == "start_array":
+            self.array(key or "", env, depth)
+
+    def build(self, event, value):
+        if event == "start_map":
+            root = {}
+        elif event == "start_array":
+            root = []
+        else:
+            return value
+        stack, name, budget = [root], None, _MAX_BUILD
+        nxt = self.next
+        while stack:
+            event, value = nxt()
+            if event == "map_key":
+                name = value
+                continue
+            if event in ("end_map", "end_array"):
+                stack.pop()
+                continue
+            budget -= 1
+            if budget < 0:
+                # Oversized value: keep walking it, but do not hold it in memory.
+                return self._skip(len(stack) + (event in ("start_map", "start_array")))
+            if event == "start_map":
+                item = {}
+            elif event == "start_array":
+                item = []
+            else:
+                item = value
+            parent = stack[-1]
+            if type(parent) is dict:
+                parent[name] = item
+            else:
+                parent.append(item)
+            if event in ("start_map", "start_array"):
+                stack.append(item)
+        return root
+
+    def _skip(self, depth: int) -> None:
+        while depth:
+            event, _ = self.next()
+            if event in ("start_map", "start_array"):
+                depth += 1
+            elif event in ("end_map", "end_array"):
+                depth -= 1
+        return None
+
+    def object(self, parent: _Env | None, key, depth) -> None:
+        if depth > _MAX_DEPTH:
+            raise ValueError("JSON nesting too deep")
+        row: dict = {}
+        env = _Env(row)
+        while True:
+            event, name = self.next()
+            if event == "end_map":
+                break
+            event, value = self.next()
+            if name in _COLLECTIONS and event == "start_array":
+                if name == "messages" and "id" not in row:
+                    env.late = []
+                self.array(name, env, depth + 1)
+            elif name in _WRAPPERS and event == "start_map":
+                self.object(env, name, depth + 1)
+            else:
+                row[name] = self.build(event, value)
+        self.close(env)
+        _leaf(self.ctx, row, parent, key)
+
+    def array(self, key: str, env: _Env | None, depth) -> None:
+        if depth > _MAX_DEPTH:
+            raise ValueError("JSON nesting too deep")
+        while True:
+            event, value = self.next()
+            if event == "end_array":
+                return
+            if event == "start_map" and key in _TRELLO and env is not None:
+                _trello(self.ctx, key, self.build(event, value), env)
+            elif event == "start_map":
+                self.object(env, key, depth + 1)
+            elif event == "start_array":
+                self.array(key, env, depth + 1)
+
+    def close(self, env: _Env) -> None:
+        f, row = self.ctx.facts, env.row
+        if env.late:
+            channel = _id(row.get("id"))
+            for message, parent, files in env.late:
+                if channel is not None:
+                    _address(f, "telegram", channel, message, parent, files, True)
+                else:  # no chat ID at all: count the message, its ID is not addressable
+                    _unaddressed(f, "telegram", parent, files)
+        if env.discord:
+            f.unique("discord", "channel", _id(row.get("channel")))
+        if env.trello:
+            f.unique("trello", "project", _id(row.get("id")))
+
+
+def _events(stream):
+    import ijson
+
+    return ijson.basic_parse(stream, use_float=True, buf_size=1 << 16)
+
+
+def _strip_bom(stream):
+    if stream.read(3) != _BOM:
+        stream.seek(0)
+    return stream
+
+
+def _parse_json(src: Source, facts: Facts, daily) -> bool:
+    import ijson
+
+    ctx = _Ctx(Facts(), daily)
+    try:
+        with src.open() as stream:
+            _Walker(_events(_strip_bom(stream)), ctx).run()
+    except (ijson.JSONError, ValueError, RecursionError, StopIteration) as error:
+        # Concatenated objects in a .json file are JSON Lines.
+        if "trailing garbage" in str(error) or "Additional data" in str(error):
+            return _parse_jsonl(src, facts)
+        if ctx.recognized:
+            raise ValueError("invalid JSON after recognized records") from None
+        return False
+    if ctx.recognized:
+        facts.merge(ctx.facts)
+    return ctx.recognized
+
+
+def _lines(stream):
+    while True:
+        line = stream.readline(_MAX_LINE)
+        if not line:
+            return
+        if len(line) == _MAX_LINE and not line.endswith(b"\n"):
+            while (rest := stream.readline(_MAX_LINE)) and not rest.endswith(b"\n"):
+                pass
+            yield None  # oversized row: skipped
+            continue
+        yield line
+
+
+def _parse_jsonl(src: Source, facts: Facts) -> bool:
+    import ijson
+
+    ctx = _Ctx(Facts())
+    with src.open() as stream:
+        for number, line in enumerate(_lines(stream)):
+            if line is None:
+                continue
+            if number == 0:
+                line = line.removeprefix(_BOM)
+            if not line.strip():
+                continue
+            try:
+                _Walker(_events(io.BytesIO(line)), ctx).run()
+            except (ijson.JSONError, ValueError, RecursionError, StopIteration):
+                continue  # an invalid row does not stop the file
+    if ctx.recognized:
+        facts.merge(ctx.facts)
+    return ctx.recognized
+
+
+def handle_json(src: Source, rel: str, facts: Facts) -> bool:
+    if src.ext != ".json":
+        return False
+    head = src.head(4096).removeprefix(_BOM).lstrip()
+    if head[:1] not in (b"{", b"["):
+        return False
+    match = _DAILY.match(rel)
+    return _parse_json(src, facts, match[1] if match else None)
+
+
+def handle_jsonl(src: Source, rel: str, facts: Facts) -> bool:
+    if src.ext not in (".jsonl", ".ndjson"):
+        return False
+    return _parse_jsonl(src, facts)
+
+
+# --- XML: Jira entity-engine and Confluence hibernate-generic ------------------------------
+
+_JIRA_XML = frozenset(("Issue", "Action", "FileAttachment"))
+_CONFLUENCE_XML = frozenset(("Page", "BlogPost", "Comment", "Attachment"))
+_XML_ROOTS = (b"<entity-engine-xml", b"<hibernate-generic")
+
+
+class _Stop(Exception):
+    pass
+
+
+def _jira_xml(f: Facts, el) -> bool:
+    fields = dict(el.attrib)
+    for child in el:
+        fields.setdefault(child.tag, child.text or "")
+    if el.tag == "Issue":
+        if not fields.get("id"):
+            return False
+        _measure(f, "jira", _TASK)
+        f.unique("jira", "task", fields["id"])
+        f.unique("jira", "project", fields.get("project"))
+        for role in ("reporter", "creator"):
+            f.unique("jira", "task_author", fields.get(role) or None)
+        _assignees(f, "jira", fields.get("assignee") or None)
+        f.created(fields.get("created"))
+    elif el.tag == "Action" and fields.get("issue") and fields.get("type", "comment") == "comment":
+        _measure(f, "jira", _TASK)
+        _comment(f, "jira", fields)
+    elif el.tag == "FileAttachment" and fields.get("issue"):
+        _measure(f, "jira", _TASK)
+        f.record("jira", "task_attachment", fields.get("id"))
+    else:
+        return False
+    return True
+
+
+def _confluence_xml(f: Facts, el) -> bool:
+    kind = el.get("class", "").rsplit(".", 1)[-1]
+    props = {p.get("name"): p for p in el.findall("property")}
+
+    def value(name):
+        prop = props.get(name)
+        if prop is None:
+            return None
+        return (prop.findtext("id") if len(prop) else prop.text or "").strip() or None
+
+    oid = (el.findtext("id") or "").strip() or None
+    _measure(f, "confluence", _WIKI)
+    for role in ("creator", "lastModifier"):
+        if kind != "Attachment":
+            f.unique("confluence", "doc_author", value(role))
+    if value("originalVersion") is not None:
+        return True  # a historical version of a page, comment or attachment: authors only
+    if kind in ("Page", "BlogPost"):
+        f.record("confluence", "document", oid)
+        f.created(value("creationDate"))
+    elif kind == "Comment":
+        f.record("confluence", "doc_comment", oid)
+        f.created(value("creationDate"))
+    else:
+        f.record("confluence", "doc_attachment", oid)
+    return True
+
+
+def _parse_xml(stream, facts: Facts) -> bool:
+    parser = expat.ParserCreate()
+    parser.buffer_text = True
+    state = {"depth": 0, "root": None, "builder": None, "recognized": False}
+
+    def stop(*_):
+        raise _Stop
+
+    def start(tag, attrs):
+        state["depth"] += 1
+        depth = state["depth"]
+        if depth == 1:
+            if tag not in ("entity-engine-xml", "hibernate-generic"):
+                raise _Stop
+            state["root"] = tag
+        elif depth == 2 and state["builder"] is None and (
+                (state["root"] == "entity-engine-xml" and tag in _JIRA_XML)
+                or (state["root"] == "hibernate-generic" and tag == "object"
+                    and attrs.get("class", "").rsplit(".", 1)[-1] in _CONFLUENCE_XML)):
+            state["builder"] = TreeBuilder()
+        if state["builder"] is not None:
+            state["builder"].start(tag, attrs)
+
+    def text(data):
+        if state["builder"] is not None:
+            state["builder"].data(data)
+
+    def end(tag):
+        builder = state["builder"]
+        if builder is not None:
+            builder.end(tag)
+            if state["depth"] == 2:
+                record = builder.close()
+                state["builder"] = None
+                handler = _jira_xml if state["root"] == "entity-engine-xml" else _confluence_xml
+                if handler(facts, record):
+                    state["recognized"] = True
+        state["depth"] -= 1
+
+    # Exports have no DTD; a declared one means another kind of XML (and could expand entities).
+    parser.StartDoctypeDeclHandler = stop
+    parser.EntityDeclHandler = stop
+    parser.ExternalEntityRefHandler = stop
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = text
+    try:
+        while chunk := stream.read(1 << 16):
+            parser.Parse(chunk, False)
+        parser.Parse(b"", True)
+    except _Stop:
+        return state["recognized"]
+    return state["recognized"]
+
+
+def handle_xml(src: Source, rel: str, facts: Facts) -> bool:
+    if src.ext != ".xml":
+        return False
+    head = src.head(1 << 16)
+    if not any(root in head for root in _XML_ROOTS):
+        return False
+    local = Facts()
+    try:
+        with src.open() as stream:
+            recognized = _parse_xml(stream, local)
+    except expat.ExpatError:
+        if local.platforms:
+            raise ValueError("invalid XML after recognized records") from None
+        return False
+    if recognized:
+        facts.merge(local)
+    return recognized
+
+
+# --- e-mail --------------------------------------------------------------------------------
+
+def _email_date(value) -> str | None:
+    if not isinstance(value, str) or len(value) > 1024:
+        return None
+    try:
+        when = parsedate_to_datetime(value)
+    except (ValueError, TypeError, IndexError, OverflowError):
+        return None
+    return when.isoformat() if when.tzinfo else None
+
+
+def _mail_attachments(part) -> int:
+    """Non-inline MIME leaves marked attachment or carrying a file name.
+
+    An attached message (message/rfc822) is one leaf: its own attachments are not added.
+    """
+    if part.get_content_type() == "message/rfc822" or not part.is_multipart():
+        disposition = (part.get_content_disposition() or "").lower()
+        if disposition == "inline":
+            return 0
+        return int(disposition == "attachment" or part.get_filename() is not None)
+    payload = part.get_payload()
+    return sum(_mail_attachments(p) for p in payload) if isinstance(payload, list) else 0
+
+
+def _record_email(facts: Facts, message_ids: str, date: str | None, attachments: int) -> None:
+    """One message: distinct by a single Message-ID, its attachments keyed by that ID."""
+    ids = _MESSAGE_ID.findall(message_ids)
+    key = ids[0] if len(ids) == 1 else None
+    facts.count("email", "email", 0)
+    facts.count("email", "email_attachment", 0)
+    facts.record("email", "email", key)
+    facts.created(date)
+    if key is None:
+        facts.count("email", "email_attachment", attachments)
+    for index in range(attachments if key is not None else 0):
+        facts.unique("email", "email_attachment", f"{key}#{index}")
+
+
+def handle_email(src: Source, rel: str, facts: Facts) -> bool:
+    if src.ext not in (".eml", ".emlx"):
+        return False
+    data = src.read()
+    if src.ext == ".emlx":  # Apple Mail: a byte-count line precedes the message
+        first, _, rest = data.partition(b"\n")
+        if first.strip().isdigit():
+            data = rest
+    message = BytesParser(policy=policy.compat32).parsebytes(data)
+    if not len(message):  # no header block: not a message
+        return False
+    ids = " ".join(str(v) for v in message.get_all("Message-ID", []))
+    _record_email(facts, ids, _email_date(message.get("Date")), _mail_attachments(message))
+    return True
+
+
+def handle_msg(src: Source, rel: str, facts: Facts) -> bool:
+    if src.ext != ".msg" or not src.head(8).startswith(_OLE_MAGIC):
+        return False
+    import extract_msg
+
+    msg = extract_msg.openMsg(src.read())
+    try:
+        if not hasattr(msg, "attachments"):
+            return False
+        date = getattr(msg, "date", None)
+        if hasattr(date, "tzinfo"):
+            date = date.isoformat() if date.tzinfo else None
+        else:
+            date = _email_date(date)
+        attachments = sum(1 for a in msg.attachments if not getattr(a, "hidden", False))
+        _record_email(facts, str(getattr(msg, "messageId", None) or ""), date, attachments)
+    finally:
+        msg.close()
+    return True
+
+
+HANDLERS = [handle_email, handle_msg, handle_json, handle_jsonl, handle_xml]

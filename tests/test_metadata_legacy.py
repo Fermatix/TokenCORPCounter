@@ -1,0 +1,570 @@
+"""Metadata of non-DataExporter exports, end to end through the CLI. All data is synthetic."""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from token_counter.cli import main
+from token_counter.core import Source
+from token_counter.metadata import legacy
+from token_counter.metadata.facts import Facts
+
+T1 = 1704110400  # 2024-01-01T12:00:00Z
+T2 = 1704196800  # 2024-01-02T12:00:00Z
+T3 = 1704283200  # 2024-01-03T12:00:00Z
+T4 = 1706788800  # 2024-02-01T12:00:00Z
+
+
+def run(files: dict[str, object]) -> dict[str, dict]:
+    """Write files below a temporary --path, run the CLI, return metadata rows by source."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "in"
+        for name, content in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            elif isinstance(content, str):
+                path.write_text(content, encoding="utf-8")
+            else:
+                path.write_text(json.dumps(content, ensure_ascii=False), encoding="utf-8")
+        out = Path(tmp) / "r.json"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            main(["--path", str(root), "--out", str(out), "--no-languages"])
+        payload = json.loads(out.read_text(encoding="utf-8"))
+    rows = {row["source"].rstrip("/"): row for row in payload["metadata"]["rows"]}
+    notes = [f.get("note") for f in payload["files"] if "metadata not" in (f.get("note") or "")]
+    if notes:
+        raise AssertionError(f"metadata errors: {notes}")
+    return rows
+
+
+def jsonl(*rows) -> str:
+    return "\n".join(r if isinstance(r, str) else json.dumps(r) for r in rows) + "\n"
+
+
+def pick(row: dict, *keys: str) -> dict:
+    return {k: row[k] for k in keys}
+
+
+CHAT = ("platforms", "data_type", "chats", "messages", "threads", "replies", "message_participants",
+        "message_attachments")
+TASK = ("platforms", "projects", "tasks", "task_comments", "task_assignees", "task_participants",
+        "task_attachments")
+DOCS = ("platforms", "documents", "doc_comments", "doc_participants", "doc_attachments")
+PERIOD = ("start_date", "end_date", "dated_records", "undated_records")
+
+
+SLACK_ROOT = {"type": "message", "ts": f"{T1}.000100", "user": "U1", "text": "root", "thread_ts": f"{T1}.000100"}
+SLACK_REPLY = {"type": "message", "ts": f"{T1 + 60}.000200", "user": "U2", "text": "reply",
+               "thread_ts": f"{T1}.000100", "files": [{"id": "F1"}, {"id": "F2"}]}
+SLACK = {
+    "slack/general/2024-01-01.json": [
+        SLACK_ROOT, SLACK_REPLY,
+        {"type": "message", "subtype": "channel_join", "ts": f"{T1 + 90}.0", "user": "U3", "text": "joined"},
+    ],
+    # The root repeats in the next day file: counted once.
+    "slack/general/2024-01-02.json": [{"type": "message", "ts": f"{T2}.000300", "user": "U1", "text": "x"},
+                                      SLACK_ROOT],
+    # The same timestamp in another channel is another message.
+    "slack/random/2024-01-01.json": [dict(SLACK_ROOT, user="U3", thread_ts=None)],
+    "slack/channels.json": [{"id": "C1", "name": "general", "created": T1, "members": ["U1"]}],
+    "slack/users.json": [{"id": "U1", "name": "user-1"}],
+}
+
+
+def tg_message(mid, ts, user, **extra):
+    return {"id": mid, "type": "message", "date": "2024-01-01T15:00:00", "date_unixtime": str(ts),
+            "from": "User", "from_id": user, "text": "x", **extra}
+
+
+TELEGRAM = {
+    "about": "Synthetic export",
+    "personal_information": {"user_id": 1, "first_name": "user-1"},
+    "contacts": {"about": "", "list": [{"first_name": "user-2", "date": "2024-01-01T00:00:00"}]},
+    "chats": {"about": "", "list": [
+        {"name": "Group", "type": "private_group", "id": 100, "messages": [
+            tg_message(1, T1, "user1", text=["Hi ", {"type": "bold", "text": "there"}]),
+            tg_message(2, T1 + 60, "user2", reply_to_message_id=1, photo="photos/p.jpg"),
+            {"id": 3, "type": "service", "date": "2024-01-01T15:01:00", "date_unixtime": str(T1 + 70),
+             "actor": "User", "actor_id": "user3", "action": "invite_members", "text": ""},
+        ]},
+        {"name": "Other", "type": "personal_chat", "id": 200, "messages": [
+            tg_message(1, T4, "user1", file="(File not included. Change data exporting settings to download.)"),
+        ]},
+        {"name": "Service only", "type": "personal_chat", "id": 300, "messages": [
+            {"id": 1, "type": "service", "date": "2024-01-01T15:00:00", "date_unixtime": str(T1),
+             "actor_id": "user4", "action": "phone_call", "text": ""},
+        ]},
+    ]},
+    "left_chats": {"about": "", "list": []},
+}
+
+
+class LegacyChats(unittest.TestCase):
+    def test_slack_daily_files(self):
+        row = run(SLACK)["slack"]
+        self.assertEqual(pick(row, *CHAT), {
+            "platforms": "slack", "data_type": "Messenger", "chats": 2, "messages": 4, "threads": 1,
+            "replies": 1, "message_participants": 3, "message_attachments": 2})
+        # Every recognized message (the repeated root too) carries a creation date; the join does not.
+        self.assertEqual(pick(row, *PERIOD), {"start_date": "2024-01-01", "end_date": "2024-01-02",
+                                              "dated_records": 5, "undated_records": 0})
+
+    def test_telegram_result_json(self):
+        row = run({"telegram/result.json": TELEGRAM})["telegram"]
+        self.assertEqual(pick(row, *CHAT), {
+            "platforms": "telegram", "data_type": "Messenger", "chats": 2, "messages": 3, "threads": 1,
+            "replies": 1, "message_participants": 2, "message_attachments": 2})
+        self.assertEqual(pick(row, *PERIOD), {"start_date": "2024-01-01", "end_date": "2024-02-01",
+                                              "dated_records": 3, "undated_records": 0})
+
+    def test_telegram_single_chat_with_late_id_and_repeats(self):
+        messages = [tg_message(10, T1, "user1", text="  "),
+                    tg_message(11, T1 + 5, "user2", reply_to_message_id=10, text=[{"type": "plain", "text": "ok"}]),
+                    tg_message(11, T1 + 5, "user2", reply_to_message_id=10)]
+        rows = run({
+            "late.json": {"name": "Chat", "type": "personal_chat", "messages": messages, "id": 7},
+            "early.json": {"name": "Chat", "type": "personal_chat", "id": 7, "messages": messages},
+            # Without any chat ID the messages are counted, but cannot be deduplicated or linked.
+            "unscoped.json": {"messages": messages[:2]},
+        })
+        expected = {"platforms": "telegram", "data_type": "Messenger", "chats": 1, "messages": 2, "threads": 1,
+                    "replies": 1, "message_participants": 2, "message_attachments": 0}
+        self.assertEqual(pick(rows["late.json"], *CHAT), expected)
+        self.assertEqual(pick(rows["early.json"], *CHAT), expected)
+        self.assertEqual(pick(rows["unscoped.json"], *CHAT), dict(
+            expected, chats=0, messages=2, threads=0, replies=1))
+
+    def test_discord_chat_exporter(self):
+        def message(mid, ts, author, kind="Default", **extra):
+            return {"id": mid, "type": kind, "timestamp": ts, "content": "text", "author": {"id": author},
+                    "attachments": [], "embeds": [], "reactions": [], **extra}
+
+        messages = [
+            message("900000000000000001", "2024-01-01T12:00:00+00:00", "a1",
+                    attachments=[{"id": "f1", "url": "https://cdn.example.com/f1"}]),
+            message("900000000000000002", "2024-01-02T12:00:00+00:00", "a2", "Reply",
+                    reference={"messageId": "900000000000000001", "channelId": "c1"}),
+            message("900000000000000003", "2024-01-02T12:30:00+00:00", "a3", "GuildMemberJoin"),
+        ]
+        late = [dict(m, id=m["id"].replace("9000", "8000")) for m in messages]
+        late[1]["reference"] = {"messageId": "800000000000000001"}
+        rows = run({
+            "discord/general.json": {"guild": {"id": "g1", "name": "Guild"},
+                                     "channel": {"id": "c1", "name": "general"},
+                                     "messages": messages, "messageCount": 3},
+            "discord-late/general.json": {"guild": {"id": "g1"}, "messages": late, "channel": {"id": "c2"}},
+        })
+        expected = {"platforms": "discord", "data_type": "Messenger", "chats": 1, "messages": 2, "threads": 1,
+                    "replies": 1, "message_participants": 2, "message_attachments": 1}
+        self.assertEqual(pick(rows["discord"], *CHAT), expected)
+        self.assertEqual(pick(rows["discord-late"], *CHAT), expected)
+        self.assertEqual(rows["discord"]["end_date"], "2024-01-02")
+
+    def test_mattermost_bulk_and_posts(self):
+        post = {"type": "post", "post": {
+            "team": "team-1", "channel": "town-square", "user": "user-1", "message": "root",
+            "create_at": T1 * 1000, "attachments": [],
+            "replies": [
+                {"user": "user-2", "message": "r1", "create_at": (T1 + 60) * 1000,
+                 "attachments": [{"path": "data/a.txt"}]},
+                {"user": "user-3", "message": "r2", "create_at": (T1 + 70) * 1000},
+            ]}}
+        direct = {"type": "direct_post", "direct_post": {
+            "channel_members": ["user-1", "user-2"], "user": "user-2", "message": "dm", "create_at": T4 * 1000}}
+        rows = run({
+            "mattermost/export.jsonl": jsonl(
+                {"type": "version", "version": 1}, {"type": "team", "team": {"name": "team-1"}},
+                {"type": "user", "user": {"username": "user-1"}}, post, direct, post, "{not json"),
+            "mm-posts.jsonl": jsonl(
+                {"id": "p1", "user_id": "u1", "channel_id": "ch1", "create_at": T1 * 1000, "message": "root",
+                 "root_id": "", "file_ids": ["f1"]},
+                {"id": "p2", "user_id": "u2", "channel_id": "ch1", "create_at": T2 * 1000, "message": "reply",
+                 "root_id": "p1"},
+                {"id": "p3", "user_id": "u3", "channel_id": "ch1", "create_at": T2 * 1000, "message": "joined",
+                 "type": "system_join_channel"}),
+        })
+        self.assertEqual(pick(rows["mattermost"], *CHAT), {
+            "platforms": "mattermost", "data_type": "Messenger", "chats": 2, "messages": 4, "threads": 1,
+            "replies": 2, "message_participants": 3, "message_attachments": 1})
+        self.assertEqual((rows["mattermost"]["start_date"], rows["mattermost"]["end_date"]),
+                         ("2024-01-01", "2024-02-01"))
+        self.assertEqual(pick(rows["mm-posts.jsonl"], *CHAT), {
+            "platforms": "mattermost", "data_type": "Messenger", "chats": 1, "messages": 2, "threads": 1,
+            "replies": 1, "message_participants": 2, "message_attachments": 1})
+
+    def test_people_are_not_added_across_platforms(self):
+        files = {"mixed/" + name.split("/", 1)[1]: data for name, data in SLACK.items()}
+        files["mixed/telegram/result.json"] = TELEGRAM
+        row = run(files)["mixed"]
+        self.assertEqual(row["platforms"], "slack, telegram")
+        self.assertEqual(row["data_type"], "Messenger")
+        self.assertIsNone(row["message_participants"])
+        self.assertEqual((row["messages"], row["chats"], row["replies"]), (4 + 3, 2 + 2, 1 + 1))
+
+    def test_no_replies_is_a_measured_zero(self):
+        row = run({"quiet/general/2024-01-01.json": [{"type": "message", "ts": f"{T1}.1", "user": "U1"}]})["quiet"]
+        self.assertEqual((row["messages"], row["replies"], row["threads"], row["message_attachments"]), (1, 0, 0, 0))
+        self.assertIsNone(row["tasks"])
+
+
+class LegacyTrackers(unittest.TestCase):
+    def test_jira_json(self):
+        first = {"id": "10001", "key": "PRJ-1", "fields": {
+            "project": {"id": "100", "key": "PRJ"}, "issuetype": {"name": "Task"}, "summary": "a",
+            "reporter": {"accountId": "acc-1"}, "assignee": {"accountId": "acc-2"},
+            "created": "2024-01-01T12:00:00.000+0000",
+            "attachment": [{"id": "att-1"}, {"id": "att-2"}],
+            "comment": {"total": 2, "comments": [
+                {"id": "c1", "author": {"accountId": "acc-3"}, "created": "2024-01-02T12:00:00.000+0000",
+                 "body": {"type": "doc", "content": [{"type": "text", "text": "x"}]}},
+                {"id": "c2", "author": {"accountId": "acc-1"}, "created": "2024-01-03T12:00:00.000+0000",
+                 "body": "y"},
+            ]}}}
+        second = {"id": "10002", "key": "PRJ-2", "fields": {
+            "project": {"id": "100"}, "summary": "b", "reporter": {"accountId": "acc-1"}, "assignee": None,
+            "created": "2024-01-04T12:00:00.000+0000", "attachment": []}}
+        row = run({"jira.json": {"startAt": 0, "total": 3, "issues": [first, second, first]}})["jira.json"]
+        self.assertEqual(pick(row, *TASK), {
+            "platforms": "jira", "projects": 1, "tasks": 2, "task_comments": 2, "task_assignees": 1,
+            "task_participants": 3, "task_attachments": 2})
+        self.assertEqual((row["data_type"], row["start_date"], row["end_date"]),
+                         ("Task tracker", "2024-01-01", "2024-01-04"))
+
+    def test_jira_xml(self):
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<entity-engine-xml>
+  <Project id="10000" name="Demo" key="DEMO"/>
+  <Project id="10001" name="Empty" key="EMPTY"/>
+  <Issue id="1" key="DEMO-1" project="10000" reporter="user-1" creator="user-1" assignee="user-2"
+         created="2024-01-01 12:00:00.0" summary="a"><description>text</description></Issue>
+  <Issue id="2" key="DEMO-2" project="10000" reporter="user-3" created="2024-01-02 12:00:00.0"/>
+  <Action id="5" issue="1" author="user-4" type="comment" created="2024-01-03 12:00:00.0"><body>abc</body></Action>
+  <Action id="6" issue="1" author="user-5" type="worklog"/>
+  <FileAttachment id="7" issue="1" filename="a.txt"/>
+  <ChangeItem id="8" group="1" field="status"/>
+</entity-engine-xml>
+"""
+        row = run({"jira-backup/entities.xml": xml})["jira-backup"]
+        self.assertEqual(pick(row, *TASK), {
+            "platforms": "jira", "projects": 1, "tasks": 2, "task_comments": 1, "task_assignees": 1,
+            "task_participants": 4, "task_attachments": 1})
+        # Entity-engine times have no zone: taken as written.
+        self.assertEqual(pick(row, *PERIOD), {"start_date": "2024-01-01", "end_date": "2024-01-03",
+                                              "dated_records": 3, "undated_records": 0})
+
+    def test_youtrack_json_and_wrapped_jsonl(self):
+        issues = [
+            {"id": "2-1", "idReadable": "YT-1", "summary": "a", "project": {"id": "0-1", "shortName": "YT"},
+             "reporter": {"login": "r1"}, "created": T1 * 1000,
+             "customFields": [{"name": "Assignee", "value": {"login": "a1"}},
+                              {"name": "State", "value": {"name": "Open"}}],
+             "comments": [{"id": "4-1", "text": "t", "author": {"login": "c1"}, "created": T2 * 1000}],
+             "attachments": [{"id": "8-1", "name": "a.png"}]},
+            {"id": "2-2", "idReadable": "YT-2", "summary": "b", "project": {"id": "0-1"},
+             "reporter": {"login": "r1"}, "created": T2 * 1000, "comments": []},
+        ]
+        wrapped = {"entity": "issue", "payload": {
+            "issue": {"id": "2-3", "idReadable": "YT-3", "summary": "c", "project": {"id": "0-1"},
+                      "created": T3 * 1000},
+            "comments": [{"id": "4-2", "author": {"login": "c2"}, "created": T3 * 1000}],
+            "attachments": [{"name": "x.png"}]}}
+        row = run({"youtrack/issues.json": issues,
+                   "youtrack/events.jsonl": jsonl(wrapped, wrapped)})["youtrack"]
+        self.assertEqual(pick(row, *TASK), {
+            "platforms": "youtrack", "projects": 1, "tasks": 3, "task_comments": 2, "task_assignees": 1,
+            "task_participants": 4, "task_attachments": 2})
+        self.assertEqual(row["end_date"], "2024-01-03")
+
+    def test_redmine_journals(self):
+        def issue(iid, project, **extra):
+            return {"id": iid, "project": {"id": project, "name": "P"}, "tracker": {"id": 1},
+                    "status": {"id": 1}, "subject": "s", "author": {"id": 3, "name": "user-3"},
+                    "created_on": "2024-01-01T12:00:00Z", "updated_on": "2024-01-05T12:00:00Z",
+                    "journals": [], **extra}
+
+        first = issue(1, 1, assigned_to={"id": 4}, attachments=[{"id": 11}], journals=[
+            {"id": 21, "user": {"id": 5}, "notes": "comment", "created_on": "2024-01-02T12:00:00Z"},
+            {"id": 22, "user": {"id": 6}, "notes": "", "details": [{"property": "attr"}],
+             "created_on": "2024-01-03T12:00:00Z"}])
+        row = run({"redmine.json": {"issues": [first, issue(2, 2)], "total_count": 2}})["redmine.json"]
+        self.assertEqual(pick(row, *TASK), {
+            "platforms": "redmine", "projects": 2, "tasks": 2, "task_comments": 1, "task_assignees": 1,
+            "task_participants": 3, "task_attachments": 1})
+        self.assertEqual(pick(row, *PERIOD), {"start_date": "2024-01-01", "end_date": "2024-01-02",
+                                              "dated_records": 3, "undated_records": 0})
+
+    def test_trello_board(self):
+        card1, card2 = "6592a940" + "0" * 15 + "1", "6592a940" + "0" * 15 + "2"
+        board = {
+            "id": "board-1", "name": "Board",
+            # Trello writes actions before cards and lists.
+            "actions": [
+                {"id": "act-1", "type": "commentCard", "date": "2024-01-03T12:00:00.000Z",
+                 "idMemberCreator": "m3", "data": {"card": {"id": card1}, "text": "comment"}},
+                {"id": "act-2", "type": "createCard", "date": "2024-01-01T12:00:00.000Z",
+                 "idMemberCreator": "m4", "data": {"card": {"id": card2}}},
+                {"id": "act-3", "type": "updateCard", "date": "2024-01-02T12:00:00.000Z",
+                 "idMemberCreator": "m9", "data": {}},
+            ],
+            "cards": [
+                {"id": card1, "idList": "l1", "idBoard": "board-1", "name": "a", "idMembers": ["m1", "m2"],
+                 "attachments": [{"id": "at-1"}]},
+                {"id": card2, "idList": "l1", "idBoard": "board-1", "name": "b", "idMembers": [],
+                 "attachments": []},
+            ],
+            "lists": [{"id": "l1", "name": "To do"}],
+            "members": [{"id": "m1"}],
+        }
+        row = run({"trello/board.json": board})["trello"]
+        self.assertEqual(pick(row, *TASK), {
+            "platforms": "trello", "projects": 1, "tasks": 2, "task_comments": 1, "task_assignees": 2,
+            "task_participants": 4, "task_attachments": 1})
+        # Card creation comes from the Trello object ID, comments from the action date.
+        self.assertEqual(pick(row, *PERIOD), {"start_date": "2024-01-01", "end_date": "2024-01-03",
+                                              "dated_records": 3, "undated_records": 0})
+
+
+class LegacyDocuments(unittest.TestCase):
+    def test_confluence_xml(self):
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<hibernate-generic datetime="2024-01-10 12:00:00">
+<object class="Space" package="com.atlassian.confluence.spaces"><id name="id">1</id></object>
+<object class="Page" package="com.atlassian.confluence.pages"><id name="id">10</id>
+  <property name="title"><![CDATA[Home]]></property>
+  <property name="space" class="Space" package="com.atlassian.confluence.spaces"><id name="id">1</id></property>
+  <property name="creator" class="ConfluenceUserImpl" package="com.atlassian.confluence.user"><id name="key"><![CDATA[user-key-1]]></id></property>
+  <property name="lastModifier" class="ConfluenceUserImpl" package="com.atlassian.confluence.user"><id name="key">user-key-2</id></property>
+  <property name="creationDate">2024-01-01 12:00:00.000</property>
+</object>
+<object class="Page" package="com.atlassian.confluence.pages"><id name="id">11</id>
+  <property name="originalVersion" class="Page" package="com.atlassian.confluence.pages"><id name="id">10</id></property>
+  <property name="creator" class="ConfluenceUserImpl" package="com.atlassian.confluence.user"><id name="key">user-key-3</id></property>
+</object>
+<object class="BlogPost" package="com.atlassian.confluence.pages"><id name="id">12</id>
+  <property name="creator" class="ConfluenceUserImpl" package="com.atlassian.confluence.user"><id name="key">user-key-1</id></property>
+</object>
+<object class="Comment" package="com.atlassian.confluence.pages"><id name="id">13</id>
+  <property name="containerContent" class="Page" package="com.atlassian.confluence.pages"><id name="id">10</id></property>
+  <property name="creator" class="ConfluenceUserImpl" package="com.atlassian.confluence.user"><id name="key">user-key-4</id></property>
+</object>
+<object class="Attachment" package="com.atlassian.confluence.pages"><id name="id">14</id>
+  <property name="containerContent" class="Page" package="com.atlassian.confluence.pages"><id name="id">10</id></property>
+  <property name="creator" class="ConfluenceUserImpl" package="com.atlassian.confluence.user"><id name="key">user-key-9</id></property>
+</object>
+<object class="BodyContent" package="com.atlassian.confluence.core"><id name="id">15</id>
+  <property name="body"><![CDATA[<p>text</p>]]></property>
+</object>
+</hibernate-generic>
+"""
+        row = run({"wiki/entities.xml": xml})["wiki"]
+        self.assertEqual(pick(row, *DOCS), {
+            "platforms": "confluence", "documents": 2, "doc_comments": 1, "doc_participants": 4,
+            "doc_attachments": 1})
+        # A time without a zone is taken as written; records without a time stay undated.
+        self.assertEqual((row["data_type"], row["dated_records"], row["undated_records"]), ("Wiki", 1, 2))
+        self.assertEqual((row["start_date"], row["end_date"]), ("2024-01-01", "2024-01-01"))
+
+    def test_confluence_json(self):
+        page = {"id": "101", "status": "current", "title": "T", "spaceId": "5", "parentId": "100",
+                "authorId": "acc-a", "createdAt": "2024-01-01T12:00:00.000Z",
+                "version": {"number": 2, "authorId": "acc-b", "createdAt": "2024-01-03T12:00:00.000Z"},
+                "body": {"storage": {"value": "<p>x</p>"}}, "_links": {"webui": "/x"}}
+        post = {k: v for k, v in page.items() if k != "parentId"} | {"id": "102", "version": {"number": 1}}
+        comment = {"id": "201", "status": "current", "pageId": "101", "body": {},
+                   "version": {"number": 1, "authorId": "acc-c", "createdAt": "2024-01-05T12:00:00.000Z"},
+                   "_links": {}}
+        row = run({"confluence-cloud/pages.json": {"results": [page, post, page], "_links": {}},
+                   "confluence-cloud/comments.json": {"results": [comment]}})["confluence-cloud"]
+        self.assertEqual(pick(row, *DOCS), {
+            "platforms": "confluence", "documents": 2, "doc_comments": 1, "doc_participants": 3,
+            "doc_attachments": None})
+        self.assertEqual((row["start_date"], row["end_date"]), ("2024-01-01", "2024-01-05"))
+
+    def test_figma_comments(self):
+        def comment(cid, user, **extra):
+            return {"id": cid, "file_key": "FILEKEY", "parent_id": "", "user": {"id": user, "handle": "user"},
+                    "created_at": "2024-01-01T12:00:00Z", "resolved_at": None, "message": "m",
+                    "client_meta": {"x": 1, "y": 2}, "order_id": cid, **extra}
+
+        rows = run({
+            "figma/comments.json": {"comments": [comment("1", "fu1"),
+                                                 comment("2", "fu2", parent_id="1",
+                                                         created_at="2024-01-02T12:00:00Z")]},
+            "figma/file.json": {"schema": "1", "file_key": "FILEKEY",
+                                "node": {"id": "0:0", "name": "Doc", "type": "DOCUMENT", "children": []},
+                                "comments": [comment("1", "fu1")]},
+        })
+        self.assertEqual(pick(rows["figma"], *DOCS), {
+            "platforms": "figma", "documents": 1, "doc_comments": 2, "doc_participants": 2,
+            "doc_attachments": None})
+        self.assertEqual(rows["figma"]["data_type"], "Design")
+
+
+class LegacyCrmSupport(unittest.TestCase):
+    def test_close(self):
+        lead = {"id": "lead_1", "display_name": "Example Co", "date_created": "2024-01-01T12:00:00+00:00",
+                "contacts": [{"id": "cont_1"}, {"id": "cont_2"}]}
+        rows = run({"close.jsonl": jsonl(
+            lead,
+            {"id": "acti_1", "_type": "Note", "lead_id": "lead_1", "date_created": "2024-01-02T12:00:00+00:00",
+             "note": "n"},
+            {"id": "cont_3", "lead_id": "lead_1", "date_created": "2024-01-02T12:00:00+00:00"},
+            lead, "", "{broken")})
+        row = rows["close.jsonl"]
+        self.assertEqual(pick(row, "platforms", "data_type", "crm_leads", "crm_contacts", "crm_activities"), {
+            "platforms": "close", "data_type": "CRM", "crm_leads": 1, "crm_contacts": 3, "crm_activities": 1})
+
+    def test_intercom(self):
+        def conversation(cid, created):
+            return {"type": "conversation", "id": cid, "created_at": created, "updated_at": created + 60,
+                    "source": {"author": {"type": "user", "id": "u1"}, "body": "hi"},
+                    "conversation_parts": {"type": "conversation_part.list", "total_count": 1,
+                                           "conversation_parts": [{"id": "p1", "body": "a", "created_at": created,
+                                                                   "author": {"type": "admin", "id": "a1"}}]}}
+
+        rows = run({"intercom.json": {"type": "conversation.list",
+                                      "conversations": [conversation("c1", T1), conversation("c2", T2),
+                                                        conversation("c1", T1)]}})
+        row = rows["intercom.json"]
+        self.assertEqual((row["platforms"], row["data_type"], row["conversations"]), ("intercom", "Support", 2))
+        self.assertEqual((row["start_date"], row["end_date"]), ("2024-01-01", "2024-01-02"))
+
+
+MAIL_A = b"""Message-ID: <a@example.com>
+From: User One <user-1@example.com>
+To: user-2@example.com
+Date: Mon, 1 Jan 2024 12:00:00 +0000
+Subject: first
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="XX"
+
+--XX
+Content-Type: text/plain
+
+body
+--XX
+Content-Type: image/png; name="logo.png"
+Content-Disposition: inline; filename="logo.png"
+Content-Transfer-Encoding: base64
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==
+--XX
+Content-Type: text/plain; name="notes.txt"
+Content-Disposition: attachment; filename="notes.txt"
+
+notes
+--XX--
+"""
+MAIL_B = b"""Message-ID: <b@example.com>
+In-Reply-To: <a@example.com>
+From: user-2@example.com
+To: user-1@example.com
+Date: Tue, 2 Jan 2024 12:00:00 +0300
+Subject: re
+
+reply
+"""
+
+
+class LegacyEmail(unittest.TestCase):
+    def test_mbox_eml_and_duplicates(self):
+        envelope = b"From user-1@example.com Mon Jan  1 12:00:00 2024\n"
+        mbox = envelope + MAIL_A + b"\n" + envelope + MAIL_B + b"\n" + envelope + MAIL_A
+        single = (b"From: user-3@example.com\nDate: Wed, 3 Jan 2024 12:00:00 -0000\nSubject: no id\n"
+                  b"Content-Type: multipart/mixed; boundary=B\n\n--B\nContent-Type: text/plain\n\nx\n"
+                  b"--B\nContent-Type: application/pdf; name=\"a.pdf\"\n\n%PDF-1.4\n--B--\n")
+        row = run({"mail/box.mbox": mbox, "mail/single.eml": single})["mail"]
+        self.assertEqual(pick(row, "platforms", "data_type", "emails", "email_attachments"), {
+            "platforms": "email", "data_type": "Email", "emails": 3, "email_attachments": 2})
+        # -0000 means "zone unknown": that message is undated.
+        self.assertEqual(pick(row, *PERIOD), {"start_date": "2024-01-01", "end_date": "2024-01-02",
+                                              "dated_records": 3, "undated_records": 1})
+
+    def test_mailbox_json(self):
+        mail = {"mailbox": "inbox", "email_datetime": "2024-01-01T12:00:00Z", "direction": "incoming",
+                "sender": "user-1@example.com", "recipient": "user-2@example.com", "cc": [], "subject": "s",
+                "body_main": "m", "body_quoted": "", "has_attachments": True, "attachments": [{"name": "a.pdf"}]}
+        row = run({"mail.json": [mail, dict(mail, has_attachments=False, attachments=[],
+                                            email_datetime="2024-01-02T12:00:00Z")]})["mail.json"]
+        self.assertEqual(pick(row, "platforms", "emails", "email_attachments", "end_date"), {
+            "platforms": "email", "emails": 2, "email_attachments": 1, "end_date": "2024-01-02"})
+
+    def test_attached_message_is_one_attachment(self):
+        forwarded = (b"Message-ID: <outer@example.com>\nDate: Mon, 1 Jan 2024 12:00:00 +0000\n"
+                     b"Content-Type: multipart/mixed; boundary=O\n\n--O\nContent-Type: text/plain\n\nsee\n"
+                     b"--O\nContent-Type: message/rfc822\nContent-Disposition: attachment\n\n" + MAIL_A + b"\n--O--\n")
+        facts = Facts()
+        self.assertTrue(legacy.handle_email(Source("x/fwd.eml", "fwd.eml", len(forwarded), data=forwarded),
+                                            "fwd.eml", facts))
+        self.assertEqual((facts.value("email"), facts.value("email_attachment")), (1, 1))
+
+    def test_outlook_msg(self):
+        class Attachment:
+            def __init__(self, hidden):
+                self.hidden = hidden
+
+        class Message:
+            messageId = "<m@example.com>"
+            date = dt.datetime(2024, 1, 1, 12, tzinfo=dt.timezone.utc)
+            attachments = [Attachment(False), Attachment(True), Attachment(False)]
+
+            def close(self):
+                pass
+
+        data = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\0" * 64
+        facts = Facts()
+        with patch("extract_msg.openMsg", return_value=Message()):
+            self.assertTrue(legacy.handle_msg(Source("x/a.msg", "a.msg", len(data), data=data), "a.msg", facts))
+            legacy.handle_msg(Source("x/b.msg", "b.msg", len(data), data=data), "b.msg", facts)
+        self.assertEqual((facts.value("email"), facts.value("email_attachment"), facts.first), (1, 2, "2024-01-01"))
+
+
+class LegacyRecognition(unittest.TestCase):
+    def test_unrecognized_files_have_no_metadata_and_no_errors(self):
+        rows = run({
+            "misc/package.json": {"name": "example", "dependencies": {}},
+            "misc/broken.json": "{not json",
+            "misc/list.jsonl": jsonl({"a": 1}, [1, 2], "null"),
+            "misc/plist.xml": '<?xml version="1.0"?>\n<!DOCTYPE plist SYSTEM "x.dtd">\n<plist><dict/></plist>\n',
+            "misc/other.xml": "<entity-engine-xml-like/>",
+            "misc/notes.txt": "From: not an email file\n",
+            "misc/lists.json": {"lists": [{"id": "a"}], "actions": [{"type": "x"}]},
+        })
+        row = rows["misc"]
+        self.assertIsNone(row["platforms"])
+        self.assertIsNone(row["messages"])
+        self.assertIsNone(row["dated_records"])
+
+    def test_concatenated_json_objects_are_json_lines(self):
+        text = jsonl({"id": "lead_1", "date_created": "2024-01-01T12:00:00+00:00", "contacts": []},
+                     {"id": "lead_2", "date_created": "2024-01-02T12:00:00+00:00", "contacts": []})
+        row = run({"leads.json": text})["leads.json"]
+        self.assertEqual((row["crm_leads"], row["crm_contacts"]), (2, 0))
+
+    def test_archive_members_are_scanned(self):
+        import zipfile
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, data in SLACK.items():
+                zf.writestr("export/" + name.split("/", 1)[1], json.dumps(data))
+        row = run({"slack.zip": buf.getvalue()})["slack.zip"]
+        self.assertEqual((row["chats"], row["messages"], row["replies"]), (2, 4, 1))
+
+    def test_large_telegram_chat_is_streamed(self):
+        messages = [tg_message(i, T1 + i, f"user{i % 3}") for i in range(5000)]
+        row = run({"big.json": {"chats": {"list": [{"id": 1, "messages": messages}]}}})["big.json"]
+        self.assertEqual((row["messages"], row["message_participants"], row["chats"]), (5000, 3, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()
