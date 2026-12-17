@@ -312,6 +312,9 @@ class LegacyTrackers(unittest.TestCase):
         # Entity-engine times have no zone: taken as written.
         self.assertEqual(pick(row, *PERIOD), {"start_date": "2024-01-01", "end_date": "2024-01-03",
                                               "dated_records": 3, "undated_records": 0})
+        # A backup starts with a long environment comment before the root element.
+        long_header = xml.replace("<entity-engine-xml>", "<!-- " + "plugin " * 20000 + " -->\n<entity-engine-xml>")
+        self.assertEqual(run({"jira-backup/entities.xml": long_header})["jira-backup"]["tasks"], 2)
 
     def test_youtrack_json_and_wrapped_jsonl(self):
         issues = [

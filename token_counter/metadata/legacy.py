@@ -924,7 +924,8 @@ def _parse_xml(stream, facts: Facts) -> bool:
 def handle_xml(src: Source, rel: str, facts: Facts) -> bool:
     if src.ext != ".xml":
         return False
-    head = src.head(1 << 16)
+    # Jira backups start with a long comment (environment, plugins); the root element follows it.
+    head = src.head(4 << 20)
     if not any(root in head for root in _XML_ROOTS):
         return False
     local = Facts()
