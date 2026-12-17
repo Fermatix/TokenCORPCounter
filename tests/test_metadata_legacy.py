@@ -127,6 +127,20 @@ class LegacyChats(unittest.TestCase):
         self.assertEqual(pick(row, *PERIOD), {"start_date": "2024-01-01", "end_date": "2024-02-01",
                                               "dated_records": 3, "undated_records": 0})
 
+    def test_slack_channel_folders_with_jsonl(self):
+        def msg(ts, user, thread=None):
+            return {"type": "message", "ts": ts, "user": user, "text": "x", **({"thread_ts": thread} if thread else {})}
+
+        rows = run({
+            "slack/ws/C1/messages.jsonl": jsonl(msg("1704164645.000100", "U1"), msg("1704164700.000100", "U2")),
+            "slack/ws/C1/replies.jsonl": jsonl(msg("1704164800.000100", "U2", "1704164645.000100"),
+                                              msg("1704164801.000100", "U3", "1704164645.000100")),
+            "slack/ws/C2/messages.jsonl": jsonl(msg("1704164645.000100", "U1")),
+        })
+        self.assertEqual(pick(rows["slack"], *CHAT), {
+            "platforms": "slack", "data_type": "Messenger", "chats": 2, "messages": 5, "threads": 1, "replies": 2,
+            "message_participants": 3, "message_attachments": 0})
+
     def test_telegram_single_chat_with_late_id_and_repeats(self):
         messages = [tg_message(10, T1, "user1", text="  "),
                     tg_message(11, T1 + 5, "user2", reply_to_message_id=10, text=[{"type": "plain", "text": "ok"}]),

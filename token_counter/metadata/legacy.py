@@ -167,6 +167,9 @@ class _Ctx:
         # One chat or board per file when the export omits its ID (a bare message list, a board
         # without "id"): the file path then scopes message IDs and names the board.
         self.file = file
+        # Folder of the file: per-channel exports keep messages.jsonl and replies.jsonl of one
+        # Slack channel in a folder named after it, without a channel field in the records.
+        self.folder = file.replace("\\", "/").rsplit("/", 1)[0] if file and "/" in file else None
         self.recognized = False
 
 
@@ -226,7 +229,7 @@ def _slack(ctx: _Ctx, r: dict, env) -> bool:
     if r.get("subtype") in _SLACK_SERVICE:
         _measure(ctx.facts, "slack", _CHAT)
         return True
-    channel = _id(_get(r, "channel", "channel_id")) or ctx.daily
+    channel = _id(_get(r, "channel", "channel_id")) or ctx.daily or ctx.folder
     files = _length(r.get("files")) or (1 if isinstance(r.get("file"), dict) else 0)
     _chat(ctx, "slack", _id(r["ts"]), channel, r.get("user"), r["ts"], files, _id(r.get("thread_ts")))
     return True
@@ -770,7 +773,7 @@ def _lines(stream):
 def _parse_jsonl(src: Source, facts: Facts) -> bool:
     import ijson
 
-    ctx = _Ctx(Facts())
+    ctx = _Ctx(Facts(), file=src.path)
     with src.open() as stream:
         for number, line in enumerate(_lines(stream)):
             if line is None:
