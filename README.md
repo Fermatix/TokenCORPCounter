@@ -164,7 +164,7 @@ Rules:
 | `undated_records` | count | Recognized records without a valid creation date. |
 | `chats` | count | Distinct channels or chats with at least one recognized message. |
 | `messages` | count | Distinct messages, replies included. |
-| `threads` | count | Distinct thread roots referenced by replies. |
+| `threads` | count | Distinct messages that received a reply: thread roots in Slack and Mattermost, replied-to messages in Telegram and Discord (a reply chain is not followed to its root). |
 | `replies` | count | Messages that answer a thread root or another message. |
 | `message_participants` | count | Distinct message author IDs; empty when more than one chat platform is present. |
 | `message_attachments` | count | File references in messages, not the number of downloaded files. |

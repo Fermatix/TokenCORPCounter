@@ -65,7 +65,9 @@ COLUMNS: list[tuple[str, str, str, str, str]] = [
     ("chats", "Chats or channels", "count", "messengers",
      "Distinct channels or chats with at least one recognized message."),
     ("messages", "Messages", "count", "messengers", "Distinct messages, replies included."),
-    ("threads", "Threads", "count", "messengers", "Distinct thread roots referenced by replies."),
+    ("threads", "Threads", "count", "messengers",
+     "Distinct messages that received a reply: thread roots in Slack and Mattermost, "
+     "replied-to messages in Telegram and Discord (a reply chain is not followed to its root)."),
     ("replies", "Replies", "count", "messengers", "Messages that answer a thread root or another message."),
     ("message_participants", "Messenger participants", "count", "messengers",
      "Distinct message author IDs; empty when more than one chat platform is present."),
