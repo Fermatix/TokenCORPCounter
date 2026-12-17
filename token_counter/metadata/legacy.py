@@ -161,9 +161,12 @@ class _Env:
 
 
 class _Ctx:
-    def __init__(self, facts: Facts, daily: str | None = None):
+    def __init__(self, facts: Facts, daily: str | None = None, file: str | None = None):
         self.facts = facts
         self.daily = daily
+        # One chat or board per file when the export omits its ID (a bare message list, a board
+        # without "id"): the file path then scopes message IDs and names the board.
+        self.file = file
         self.recognized = False
 
 
@@ -237,7 +240,7 @@ def _telegram(ctx: _Ctx, r: dict, env) -> bool:
         _measure(ctx.facts, "telegram", _CHAT)
         return True
     envelope = env.row if env is not None else {}
-    channel = _id(r.get("chat_id")) or _id(envelope.get("id"))
+    channel = _id(r.get("chat_id")) or _id(envelope.get("id")) or (ctx.file if env is None else None)
     files = {v for v in (r.get("file"), r.get("photo")) if isinstance(v, str) and v.strip()}
     _chat(ctx, "telegram", _id(r.get("id")), channel, r.get("from_id"), _get(r, "date_unixtime", "date"),
           len(files), _id(r.get("reply_to_message_id")), env)
@@ -683,7 +686,7 @@ class _Walker:
                         row["id"] = ident
                 else:
                     row[name] = item
-        self.close(env)
+        self.close(env, depth)
         if not oversized:
             _leaf(self.ctx, row, parent, key)
 
@@ -703,10 +706,11 @@ class _Walker:
             elif event == "start_array":
                 self.array(key, env, depth + 1)
 
-    def close(self, env: _Env) -> None:
+    def close(self, env: _Env, depth: int = 1) -> None:
         f, row = self.ctx.facts, env.row
+        root = self.ctx.file if depth == 0 else None  # the file's own object
         if env.late:
-            channel = _id(row.get("id"))
+            channel = _id(row.get("id")) or root
             for message, parent, files in env.late:
                 if channel is not None:
                     _address(f, "telegram", channel, message, parent, files, True)
@@ -716,7 +720,7 @@ class _Walker:
             _measure(f, "discord", ("channel",))
             f.unique("discord", "channel", _id(row.get("channel")))
         if env.trello:
-            f.unique("trello", "project", _id(row.get("id")))
+            f.unique("trello", "project", _id(row.get("id")) or root)
 
 
 def _events(stream):
@@ -734,7 +738,7 @@ def _strip_bom(stream):
 def _parse_json(src: Source, facts: Facts, daily) -> bool:
     import ijson
 
-    ctx = _Ctx(Facts(), daily)
+    ctx = _Ctx(Facts(), daily, src.path)
     try:
         with src.open() as stream:
             _Walker(_events(_strip_bom(stream)), ctx).run()

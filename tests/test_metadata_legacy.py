@@ -134,16 +134,16 @@ class LegacyChats(unittest.TestCase):
         rows = run({
             "late.json": {"name": "Chat", "type": "personal_chat", "messages": messages, "id": 7},
             "early.json": {"name": "Chat", "type": "personal_chat", "id": 7, "messages": messages},
-            # Without any chat ID the messages are counted, but cannot be deduplicated or linked.
+            # Without a chat ID the file is the chat: a chat export holds one chat.
             "unscoped.json": {"messages": messages[:2]},
+            "bare.json": messages[:2],
         })
         expected = {"platforms": "telegram", "data_type": "Messenger", "chats": 1, "messages": 2, "threads": 1,
                     "replies": 1, "message_participants": 2, "message_attachments": 0}
         self.assertEqual(pick(rows["late.json"], *CHAT), expected)
         self.assertEqual(pick(rows["early.json"], *CHAT), expected)
-        # Channel and thread are not measured at all then: empty cells, not zeros.
-        self.assertEqual(pick(rows["unscoped.json"], *CHAT), dict(
-            expected, chats=None, messages=2, threads=None, replies=1))
+        self.assertEqual(pick(rows["unscoped.json"], *CHAT), expected)
+        self.assertEqual(pick(rows["bare.json"], *CHAT), expected)
 
     def test_discord_chat_exporter(self):
         def message(mid, ts, author, kind="Default", **extra):
@@ -386,6 +386,11 @@ class LegacyTrackers(unittest.TestCase):
         # Card creation comes from the Trello object ID, comments from the action date.
         self.assertEqual(pick(row, *PERIOD), {"start_date": "2024-01-01", "end_date": "2024-01-03",
                                               "dated_records": 3, "undated_records": 0})
+        # A board export without its own ID or idBoard on cards: the file is the board.
+        bare = {k: v for k, v in board.items() if k != "id"}
+        bare["cards"] = [{k: v for k, v in c.items() if k != "idBoard"} for c in board["cards"]]
+        rows = run({"trello/a.json": bare, "trello/b.json": dict(bare, cards=[dict(bare["cards"][0], id="x" * 24)])})
+        self.assertEqual((rows["trello"]["projects"], rows["trello"]["tasks"]), (2, 3))
 
 
 class LegacyDocuments(unittest.TestCase):
