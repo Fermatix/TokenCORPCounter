@@ -460,6 +460,13 @@ class LegacyDocuments(unittest.TestCase):
             "doc_attachments": None})
         self.assertEqual(rows["figma"]["data_type"], "Design")
 
+    def test_notion_markdown_pages(self):
+        page_id, other = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+        rows = run({f"notion/Home {page_id}.md": "# Home\n", f"notion/Home/Child {other}.md": "# Child\n",
+                    f"notion/copy/Home {page_id}.md": "# Home\n", "notion/readme.md": "# Not a page\n"})
+        self.assertEqual(pick(rows["notion"], "platforms", "data_type", "documents", "start_date"),
+                         {"platforms": "notion", "data_type": "Wiki", "documents": 2, "start_date": None})
+
 
 class LegacyCrmSupport(unittest.TestCase):
     def test_close(self):

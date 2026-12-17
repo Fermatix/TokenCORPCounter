@@ -1116,4 +1116,19 @@ def handle_telegram_html(src: Source, rel: str, facts: Facts) -> bool:
     return parser.seen
 
 
-HANDLERS = [handle_email, handle_msg, handle_json, handle_jsonl, handle_xml, handle_telegram_html]
+# --- Notion Markdown export -----------------------------------------------------------------
+
+_NOTION_PAGE = re.compile(r"(?:^|[ _-])([0-9a-f]{32})\.md$")
+
+
+def handle_notion(src: Source, rel: str, facts: Facts) -> bool:
+    """A Notion export page: <title> <32 hex page ID>.md. Pages only; no dates or authors in the files."""
+    match = _NOTION_PAGE.search(src.name)
+    if not match:
+        return False
+    _measure(facts, "notion", ("document",))
+    facts.unique("notion", "document", match.group(1))
+    return True
+
+
+HANDLERS = [handle_email, handle_msg, handle_json, handle_jsonl, handle_xml, handle_telegram_html, handle_notion]

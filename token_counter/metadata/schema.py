@@ -12,7 +12,7 @@ SCHEMA = "corp-metadata-report/1"
 DATA_TYPES = {
     "slack": "Messenger", "telegram": "Messenger", "discord": "Messenger", "mattermost": "Messenger",
     "jira": "Task tracker", "youtrack": "Task tracker", "trello": "Task tracker", "redmine": "Task tracker",
-    "confluence": "Wiki", "figma": "Design",
+    "confluence": "Wiki", "notion": "Wiki", "figma": "Design",
     "email": "Email", "close": "CRM", "intercom": "Support",
 }
 
