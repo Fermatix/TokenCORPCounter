@@ -65,6 +65,7 @@ Quote paths that contain spaces or non-ASCII characters. The report format is ta
 | `--workers N` | number of processes when identifying languages (threads with `--no-languages`), up to 8 by default |
 | `--max-member-mb N` | do not extract archive members larger than N MB, 2048 by default |
 | `--no-metadata` | leave out the metadata table; the rest of the report is unchanged |
+| `--metadata-depth N` | path levels that define a metadata source; 1 (default) matches the `sources` sheet, 2 splits each top-level folder or archive into its subfolders |
 | `--stage original\|anonymized` | processing stage of the input, written to the metadata table |
 | `--top N` | how many of the heaviest files and sources to show in the console |
 
@@ -109,7 +110,7 @@ A previously aggregated catalog CSV contains no original file contents. To obtai
 
 ## Metadata table
 
-Every report also gets a metadata table, schema `corp-metadata-report/1`: one row per source (the same sources as the `sources` sheet). It describes what an export contains, so that it can be loaded into a catalog or CRM without opening the files again. `--no-metadata` turns it off.
+Every report also gets a metadata table, schema `corp-metadata-report/1`: one row per source (the same sources as the `sources` sheet; `--metadata-depth 2` splits each of them into its subfolders, also inside archives, when one folder holds several exports). It describes what an export contains, so that it can be loaded into a catalog or CRM without opening the files again. `--no-metadata` turns it off.
 
 - `.xlsx`: sheet `metadata` (the table) and sheet `metadata_columns` (definitions, units, schema, tokenizer, stage and run time).
 - `.json`: a `metadata` section with `schema`, `tool`, `generated_at`, `tokenizer`, `stage`, `columns` and `rows`.

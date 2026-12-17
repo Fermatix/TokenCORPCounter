@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from collections import Counter, defaultdict
 
 from ..core import Row
@@ -22,12 +23,28 @@ def _languages(counts: Counter) -> str:
     return ", ".join(f"{code.upper()} {int(share + 0.5)}%" for code, share in shares)
 
 
-def build_rows(rows: list[Row], *, stage: str | None = None, languages_only: bool = False) -> list[dict]:
-    from ..report import source_of
+def source_at(path: str, depth: int = 1) -> str:
+    """Source of a row with ``depth`` path levels; an archive boundary ``!/`` counts as a level separator.
 
+    depth=1 is the source of the ``sources`` sheet. A deeper source ends with ``/`` when it is a
+    folder (or ``!/`` for a whole archive); a file with fewer levels is its own source.
+    """
+    if depth <= 1:
+        from ..report import source_of
+
+        return source_of(path)
+    parts = re.split(r"(!/|/)", path.replace("\\", "/"))
+    names, seps = parts[0::2], parts[1::2]
+    if len(names) <= depth:
+        return path
+    return "".join(n + s for n, s in zip(names[:depth], seps[:depth]))
+
+
+def build_rows(rows: list[Row], *, stage: str | None = None, languages_only: bool = False,
+               depth: int = 1) -> list[dict]:
     groups: dict[str, list[Row]] = defaultdict(list)
     for row in rows:
-        groups[source_of(row.path)].append(row)
+        groups[source_at(row.path, depth)].append(row)
     table = []
     for source, members in groups.items():
         facts = Facts()

@@ -61,6 +61,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="maximum visually analyzed screens per Figma export (default: 12; coverage is reported)")
     p.add_argument("--no-metadata", dest="metadata", action="store_false", default=True,
                    help="leave out the metadata table (records, people, periods per source)")
+    p.add_argument("--metadata-depth", type=int, default=1, metavar="N",
+                   help="path levels that define a metadata source (default 1: same as the sources sheet; "
+                   "2 splits each top-level folder or archive into its subfolders)")
     p.add_argument("--stage", choices=["original", "anonymized"],
                    help="processing stage of the input, written to the metadata table")
     p.add_argument("--top", type=int, default=25, help="how many of the heaviest files and sources to show in the console")
@@ -71,6 +74,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         p.error("--figma cannot be combined with --languages-only")
     if not args.figma and (args.figma_model or args.figma_device != "auto" or args.figma_max_screens != 12):
         p.error("Figma options require --figma")
+    if args.metadata_depth < 1:
+        p.error("--metadata-depth must be positive")
+    if not args.metadata and args.metadata_depth != 1:
+        p.error("--metadata-depth requires the metadata table")
     if args.figma_max_screens < 1:
         p.error("--figma-max-screens must be positive")
     return args
@@ -204,7 +211,7 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
     if args.metadata:
         from .metadata.table import build_rows, payload
 
-        table = build_rows(rows, stage=args.stage, languages_only=args.languages_only)
+        table = build_rows(rows, stage=args.stage, languages_only=args.languages_only, depth=args.metadata_depth)
         metadata = payload(table, stage=args.stage, languages_only=args.languages_only)
         recognized = sum(1 for record in table if record["platforms"])
         print(f"Metadata: {len(table)} sources, {recognized} with recognized records")

@@ -86,6 +86,23 @@ class TableTest(unittest.TestCase):
         self.assertIsNone(drive["export_status"])
 
 
+class DepthTest(unittest.TestCase):
+    def test_source_at(self):
+        from token_counter.metadata.table import source_at
+
+        self.assertEqual(source_at("a.zip!/slack/x.json", 1), "a.zip")
+        self.assertEqual(source_at("a.zip!/slack/x.json", 2), "a.zip!/slack/")
+        self.assertEqual(source_at("a.zip!/top.json", 2), "a.zip!/top.json")
+        self.assertEqual(source_at("Folder/sub/x/y.txt", 2), "Folder/sub/")
+        self.assertEqual(source_at("file.txt", 3), "file.txt")
+
+    def test_rows_split_by_depth(self):
+        rows = [Row("Box/a/x.txt", "text", "txt", "text", 1), Row("Box/b/y.txt", "text", "txt", "text", 2)]
+        self.assertEqual([r["source"] for r in build_rows(rows)], ["Box/"])
+        self.assertEqual([(r["source"], r["total_bytes"]) for r in build_rows(rows, depth=2)],
+                         [("Box/a/", 1), ("Box/b/", 2)])
+
+
 class OutputTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
