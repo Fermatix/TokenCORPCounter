@@ -64,6 +64,10 @@ DEFINITIONS = {
 def _definition(column: str) -> str | None:
     if column in DEFINITIONS:
         return DEFINITIONS[column]
+    from .metadata.schema import DEFINITIONS as METADATA_DEFINITIONS
+
+    if column in METADATA_DEFINITIONS:
+        return METADATA_DEFINITIONS[column]
     if column.endswith("_percent"):
         return f"Percent of language_letters assigned to {column.removesuffix('_percent')} (ISO 639-1). " \
                "Weighted by letters, including unknown in the denominator; not model confidence."
@@ -171,7 +175,8 @@ def _files_total(total: dict, language_columns: list[str]) -> dict:
 
 def write_report(rows: list[Row], out: Path, with_base64: bool, *,
                  with_languages: bool | None = None, languages_only: bool = False, with_files: bool = True,
-                 figma: list[dict] | None = None) -> None:
+                 figma: list[dict] | None = None, metadata: dict | None = None) -> None:
+    """``metadata`` is the corp-metadata-report/1 document (see token_counter.metadata.table)."""
     mark_duplicates(rows)
     if with_languages is None:
         with_languages = any(row.language_counts is not None for row in rows)
@@ -200,6 +205,8 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
                 record["language_counts"] = row.language_counts or {}
         if figma is not None:
             payload["figma"] = figma
+        if metadata is not None:
+            payload["metadata"] = metadata
         out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     elif suffix == ".md":
         text = _markdown(records if with_files else [], sources, categories, columns, summary_columns,
@@ -209,10 +216,14 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
 
             text += "\n## Figma\n\n" + _md_table(FIGMA_HEADERS, [
                 [r.get(c) if r.get(c) is not None else "неизвестно" for c in FIGMA_COLUMNS] for r in figma]) + "\n"
+        if metadata is not None:
+            keys = [c["key"] for c in metadata["columns"]]
+            text += f"\n## Metadata ({metadata['schema']})\n\n" + _md_table(
+                keys, [[r[k] for k in keys] for r in metadata["rows"]]) + "\n"
         out.write_text(text, encoding="utf-8")
     elif suffix == ".xlsx":
         _write_xlsx(records if with_files else [], sources, categories, columns, summary_columns, out,
-                    language_table, language_method, figma)
+                    language_table, language_method, figma, metadata)
     else:
         # A CSV holds one table, so it gets the files; utf-8-sig so Excel opens non-ASCII paths correctly
         with out.open("w", newline="", encoding="utf-8-sig") as f:
@@ -229,6 +240,12 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
                 writer.writeheader()
                 writer.writerows({**r, "people_count": r["people_count"] if r["people_count"] is not None
                                   else "неизвестно"} for r in figma)
+        if metadata is not None:
+            # CSV has one table: the metadata table is written beside it.
+            with out.with_name(out.stem + ".metadata.csv").open("w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.DictWriter(f, fieldnames=[c["key"] for c in metadata["columns"]])
+                writer.writeheader()
+                writer.writerows(metadata["rows"])
 
 
 @lru_cache(maxsize=2)
@@ -269,8 +286,33 @@ def _summary_sheet(ws, by: str, summary: list[dict], total: dict, summary_column
     _append_xlsx(ws, [total[c] for c in header], total=True, columns=header)
 
 
+def _metadata_sheets(wb, metadata: dict) -> None:
+    from openpyxl.utils import get_column_letter
+
+    keys = [c["key"] for c in metadata["columns"]]
+    ws = wb.create_sheet("metadata")
+    ws.freeze_panes = "B2"
+    ws.column_dimensions["A"].width = 40
+    for index in range(2, len(keys) + 1):
+        ws.column_dimensions[get_column_letter(index)].width = 18
+    _append_xlsx(ws, keys, header=True)
+    for record in metadata["rows"]:
+        _append_xlsx(ws, [record[k] for k in keys], columns=keys)
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(keys))}{len(metadata['rows']) + 1}"
+    ws = wb.create_sheet("metadata_columns")
+    for column, width in zip("ABCDE", (30, 34, 10, 14, 100)):
+        ws.column_dimensions[column].width = width
+    _append_xlsx(ws, ["key", "label", "unit", "group", "definition"], header=True)
+    for c in metadata["columns"]:
+        _append_xlsx(ws, [c["key"], c["label"], c["unit"], c["group"], c["definition"]])
+    _append_xlsx(ws, [])
+    for key in ("schema", "tool", "generated_at", "tokenizer", "stage"):
+        _append_xlsx(ws, [key, metadata[key]])
+    _append_xlsx(ws, ["empty cell", "not measured; 0 is a measured zero"])
+
+
 def _write_xlsx(records, sources, categories, columns, summary_columns, out: Path,
-                language_table, language_method, figma=None) -> None:
+                language_table, language_method, figma=None, metadata=None) -> None:
     from openpyxl import Workbook
     from openpyxl.utils import get_column_letter
 
@@ -329,6 +371,8 @@ def _write_xlsx(records, sources, categories, columns, summary_columns, out: Pat
             ws.row_dimensions[index].height = min(409, max(45, lines * 14 + 8))
             _append_xlsx(ws, values, wrap=True)
         ws.auto_filter.ref = f"A1:F{len(figma) + 1}"
+    if metadata is not None:
+        _metadata_sheets(wb, metadata)
     wb.save(out)
 
 

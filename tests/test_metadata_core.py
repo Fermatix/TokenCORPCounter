@@ -1,0 +1,127 @@
+"""Metadata table core: facts, attachment rule, table rows and report outputs (synthetic data only)."""
+
+from __future__ import annotations
+
+import csv
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from token_counter import cli
+from token_counter.core import Row
+from token_counter.metadata.extract import inner_path, is_attachment
+from token_counter.metadata.facts import Facts, to_day
+from token_counter.metadata.schema import KEYS, SCHEMA
+from token_counter.metadata.table import build_rows
+
+
+class FactsTest(unittest.TestCase):
+    def test_dates(self):
+        self.assertEqual(str(to_day("2024-01-02T03:04:05.000+0000")), "2024-01-02")
+        self.assertEqual(str(to_day("2024-01-01T23:30:00-02:00")), "2024-01-02")
+        self.assertEqual(str(to_day(1704164645000)), "2024-01-02")
+        self.assertEqual(str(to_day("1704164645.000100")), "2024-01-02")
+        self.assertEqual(str(to_day("2024-01-02T23:04:05")), "2024-01-02")  # no zone: taken as written
+        for bad in ("soon", None, True, 0, "1970-01-01T00:00:00Z"):
+            self.assertIsNone(to_day(bad), bad)
+
+    def test_unique_merge_and_people(self):
+        a, b = Facts(), Facts()
+        a.unique("slack", "message", "C1/1.0")
+        b.unique("slack", "message", "C1/1.0")
+        b.unique("slack", "message", "C1/2.0")
+        a.count("slack", "message")  # a record without an ID
+        a.unique("slack", "message_author", "U1")
+        b.unique("telegram", "message_author", "U1")
+        a.created("2024-01-02T00:00:00Z")
+        b.created("2023-12-31T00:00:00Z")
+        b.created("no date")
+        a.merge(b)
+        self.assertEqual(a.value("message"), 3)
+        self.assertIsNone(a.value("message_author", single_platform=True))
+        self.assertEqual(a.value("message_author"), 2)
+        self.assertIsNone(a.value("task"))
+        self.assertEqual((a.first, a.last, a.dated, a.undated), ("2023-12-31", "2024-01-02", 2, 1))
+        with self.assertRaises(ValueError):
+            a.count("slack", "unknown_entity")
+
+    def test_attachment_rule(self):
+        self.assertEqual(inner_path("mm.zip!/files/f1/a.txt"), "files/f1/a.txt")
+        self.assertEqual(inner_path("Drive/docs/a.txt"), "docs/a.txt")
+        self.assertTrue(is_attachment("mm.zip!/files/f1/a.txt", False))
+        self.assertFalse(is_attachment("mm.zip!/files.jsonl", False))
+        self.assertFalse(is_attachment("figma.zip!/files/KEY/comments.jsonl", False))
+        self.assertTrue(is_attachment("figma.zip!/files/KEY/thumbnail", False))
+        self.assertTrue(is_attachment("yt.zip!/issues/2-1/files/9-1/a.pdf", False))
+        self.assertTrue(is_attachment("Export/Вложения/a.pdf", False))
+        self.assertFalse(is_attachment("Export/docs/a.pdf", False))
+        self.assertTrue(is_attachment("Export/docs/a.png", True))
+
+
+class TableTest(unittest.TestCase):
+    def test_rows_roles_and_empty_cells(self):
+        facts = Facts()
+        facts.unique("jira", "task", "1")
+        facts.created("2024-03-01T00:00:00Z")
+        main = Row("src.zip!/issues.jsonl", "json", "jsonl", "text", 100, chars=40, text_tokens=10,
+                   clean_text_tokens=6, meta=facts)
+        attachment = Row("src.zip!/attachments/1-a.pdf", "pdf", "pdf", "pdf", 50, chars=20, text_tokens=5,
+                         clean_text_tokens=4, is_attachment=True)
+        other = Row("Drive/a.txt", "text", "txt", "text", 7, chars=7, text_tokens=2, clean_text_tokens=2)
+        rows = build_rows([main, attachment, other], stage="original")
+        self.assertEqual([r["source"] for r in rows], ["Drive/", "src.zip"])
+        drive, src = rows
+        self.assertEqual(list(src), KEYS)
+        self.assertEqual((src["base_files"], src["attachment_files"], src["base_bytes"], src["attachment_bytes"]),
+                         (1, 1, 100, 50))
+        self.assertEqual((src["clean_base_tokens"], src["raw_base_tokens"], src["base_characters"]), (6, 10, 40))
+        self.assertEqual((src["clean_tokens_with_attachments"], src["raw_tokens_with_attachments"]), (10, 15))
+        self.assertEqual((src["tasks"], src["start_date"], src["dated_records"], src["platforms"]),
+                         (1, "2024-03-01", 1, "jira"))
+        self.assertEqual((src["data_type"], src["stage"]), ("Task tracker", "original"))
+        # Nothing recognized: activity columns stay empty, not zero.
+        self.assertIsNone(drive["tasks"])
+        self.assertIsNone(drive["start_date"])
+        self.assertIsNone(drive["export_status"])
+
+
+class OutputTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.data = self.tmp / "in"
+        (self.data / "notes").mkdir(parents=True)
+        (self.data / "notes" / "a.md").write_text("# Title\n\nSome text for the test.\n", encoding="utf-8")
+
+    def run_cli(self, name, *flags):
+        out = self.tmp / name
+        self.assertEqual(cli.main(["--path", str(self.data), "--out", str(out), "--no-languages", *flags]), 0)
+        return out
+
+    def test_json_has_metadata_and_opt_out_keeps_the_rest(self):
+        with_meta = json.loads(self.run_cli("a.json", "--stage", "anonymized").read_text(encoding="utf-8"))
+        without = json.loads(self.run_cli("b.json", "--no-metadata").read_text(encoding="utf-8"))
+        meta = with_meta.pop("metadata")
+        self.assertEqual(with_meta, without)
+        self.assertEqual(meta["schema"], SCHEMA)
+        self.assertEqual(meta["stage"], "anonymized")
+        self.assertEqual([c["key"] for c in meta["columns"]], KEYS)
+        (row,) = meta["rows"]
+        self.assertEqual((row["source"], row["base_files"], row["stage"]), ("notes/", 1, "anonymized"))
+
+    def test_xlsx_and_csv(self):
+        from openpyxl import load_workbook
+
+        book = load_workbook(self.run_cli("r.xlsx"), read_only=True)
+        self.assertEqual(book.sheetnames[-2:], ["metadata", "metadata_columns"])
+        header = next(book["metadata"].iter_rows(values_only=True))
+        self.assertEqual(list(header), KEYS)
+        out = self.run_cli("r.csv")
+        with out.with_name("r.metadata.csv").open(encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(rows[0]["source"], "notes/")
+        self.assertFalse(self.run_cli("n.csv", "--no-metadata").with_name("n.metadata.csv").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

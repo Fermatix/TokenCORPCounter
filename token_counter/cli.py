@@ -59,6 +59,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="local Figma inference device (default: auto)")
     p.add_argument("--figma-max-screens", type=int, default=12,
                    help="maximum visually analyzed screens per Figma export (default: 12; coverage is reported)")
+    p.add_argument("--no-metadata", dest="metadata", action="store_false", default=True,
+                   help="leave out the metadata table (records, people, periods per source)")
+    p.add_argument("--stage", choices=["original", "anonymized"],
+                   help="processing stage of the input, written to the metadata table")
     p.add_argument("--top", type=int, default=25, help="how many of the heaviest files and sources to show in the console")
     args = p.parse_args(argv)
     if args.languages_only and args.base64:
@@ -150,7 +154,7 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
     opts = Options(image_detail=args.image_detail, base64=args.base64,
                    max_member_bytes=args.max_member_mb << 20,
                    languages=args.languages, languages_only=args.languages_only,
-                   figma=args.figma, figma_staging=staging)
+                   figma=args.figma, figma_staging=staging, metadata=args.metadata)
     skip = {out.resolve()} if out else set()
     if args.figma:
         from .figma_model import cache_root, default_model_path
@@ -196,9 +200,18 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
                   f"{report['volume']}\n{report['complexity']}\nКоличество людей: {people}\n"
                   f"{report['visual_assessment']}")
     print_summary(rows, top=args.top, with_languages=args.languages, languages_only=args.languages_only)
+    metadata = None
+    if args.metadata:
+        from .metadata.table import build_rows, payload
+
+        table = build_rows(rows, stage=args.stage, languages_only=args.languages_only)
+        metadata = payload(table, stage=args.stage, languages_only=args.languages_only)
+        recognized = sum(1 for record in table if record["platforms"])
+        print(f"Metadata: {len(table)} sources, {recognized} with recognized records")
     print(f"Files: {len(files)}, report rows: {len(rows)}, time: {time.monotonic() - started:.1f} s")
     if out is not None:
         write_report(rows, out, with_base64=args.base64, with_languages=args.languages,
-                     languages_only=args.languages_only, with_files=args.files, figma=figma_reports)
+                     languages_only=args.languages_only, with_files=args.files, figma=figma_reports,
+                     metadata=metadata)
         print(f"Report: {out}")
     return 0

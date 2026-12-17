@@ -6,7 +6,10 @@ import io
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
+
+if TYPE_CHECKING:
+    from .metadata.facts import Facts
 
 
 @dataclass
@@ -19,6 +22,7 @@ class Options:
     languages_only: bool = False
     figma: bool = False
     figma_staging: str = ""
+    metadata: bool = True
 
     def __post_init__(self) -> None:
         if self.languages_only:
@@ -98,6 +102,8 @@ class Row:
     error: bool = False
     language_counts: dict[str, int] | None = None
     language_excluded_letters: int = 0
+    meta: Facts | None = None  # metadata facts of this file, merged per source in the metadata table
+    meta_error: str = ""  # records of this file could not be parsed; kept out of the token sheets
 
     @property
     def clean_tokens(self) -> int:

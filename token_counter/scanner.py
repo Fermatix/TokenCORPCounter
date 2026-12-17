@@ -84,6 +84,15 @@ def _attachment(src: Source) -> bool:
     )
 
 
+def _metadata(src: Source, kind: str, row: Row) -> None:
+    from .metadata.extract import extract
+
+    try:
+        row.meta, row.meta_error = extract(src, kind)
+    except OSError as error:
+        row.meta, row.meta_error = None, f"metadata not read: {_describe(error)}"
+
+
 def scan(src: Source, opts: Options) -> list[Row]:
     capture_note = ""
     signature = b""
@@ -130,6 +139,10 @@ def scan(src: Source, opts: Options) -> list[Row]:
         rows = [_fallback(src, row, opts, e)]
     if capture_note:
         rows[0].notes.append(capture_note)
+    # Archives are not records themselves; their members are scanned individually.
+    # An e-mail message is a record: its own row carries the message metadata.
+    if getattr(opts, "metadata", False) and rows[0] is row and (kind not in CONTAINERS or kind in ("eml", "msg")):
+        _metadata(src, kind, row)
     if rows[0] is row and not row.checksum:
         try:
             checksum = hashlib.sha256()
