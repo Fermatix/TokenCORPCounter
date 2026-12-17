@@ -233,6 +233,40 @@ class LegacyChats(unittest.TestCase):
         self.assertEqual((row["messages"], row["replies"], row["threads"], row["message_attachments"]), (1, 0, 0, 0))
         self.assertIsNone(row["tasks"])
 
+    def test_telegram_desktop_html(self):
+        def page(body):
+            return ('<!DOCTYPE html><html><head><meta charset="utf-8"/><title>Exported Data</title></head><body>'
+                    '<div class="page_wrap"><div class="page_header"><div class="text bold">Chat</div></div>'
+                    '<div class="history">' + body + '</div></div></body></html>')
+
+        def msg(i, author=None, date="02.01.2024 10:00:00 UTC+03:00", reply=None, media=False, joined=False):
+            name = f'<div class="from_name">{author}</div>' if author else ""
+            to = f'<div class="reply_to details">In reply to <a href="#go_to_message{reply}">this</a></div>' if reply else ""
+            files = '<div class="media_wrap clearfix"><a class="photo_wrap" href="photos/p.jpg"></a></div>' if media else ""
+            cls = "message default clearfix" + (" joined" if joined else "")
+            return (f'<div class="{cls}" id="message{i}"><div class="pull_left userpic_wrap"></div><div class="body">'
+                    f'<div class="pull_right date details" title="{date}">10:00</div>{name}{to}{files}'
+                    f'<div class="text">hello</div></div></div>')
+
+        service = '<div class="message service" id="message-1"><div class="body details">joined</div></div>'
+        forwarded = ('<div class="message default clearfix" id="message5"><div class="body">'
+                     '<div class="pull_right date details" title="03.01.2024 09:00:00 UTC+03:00">9:00</div>'
+                     '<div class="from_name">Carol</div><div class="pull_left forwarded userpic_wrap"></div>'
+                     '<div class="forwarded body"><div class="from_name">Somebody else</div>'
+                     '<div class="text">fwd</div></div></div></div>')
+        first = page(service + msg(1, "Alice") + msg(2, joined=True, media=True) + msg(3, "Bob", reply=1))
+        second = page(msg(4, joined=True, reply=1, date="01.01.2024 23:30:00 UTC+03:00") + forwarded)
+        rows = run({"tg/chat_a/messages.html": first, "tg/chat_a/messages2.html": second,
+                    "tg/chat_b/messages.html": page(msg(1, "Alice"))})
+        row = rows["tg"]
+        self.assertEqual(pick(row, *CHAT), {
+            "platforms": "telegram", "data_type": "Messenger", "chats": 2, "messages": 6, "threads": 1,
+            "replies": 2, "message_participants": 3, "message_attachments": 1})
+        self.assertEqual((row["start_date"], row["end_date"]), ("2024-01-01", "2024-01-03"))
+        # Ordinary HTML is not a chat.
+        self.assertIsNone(run({"site/messages.html": "<html><body><div class='page_wrap'>x</div></body></html>"})
+                          ["site"]["platforms"])
+
 
 class LegacyTrackers(unittest.TestCase):
     def test_jira_json(self):

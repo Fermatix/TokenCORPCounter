@@ -120,7 +120,7 @@ An empty cell means "not measured"; `0` is a measured zero. Record counts come f
 
 | Kind | Formats |
 |---|---|
-| Messengers | Slack (daily channel files), Telegram (`result.json`), Discord, Mattermost (DataExporter, bulk JSONL) |
+| Messengers | Slack (daily channel files), Telegram (`result.json` and Telegram Desktop HTML `messages*.html`), Discord, Mattermost (DataExporter, bulk JSONL) |
 | Task trackers | Jira (DataExporter, JSON, XML backup), YouTrack (DataExporter, JSON), Trello (DataExporter, board JSON), Redmine JSON |
 | Documents and wikis | Confluence (DataExporter, XML backup, JSON), Figma (DataExporter, comments JSON) |
 | E-mail | `.eml`, `.msg`, `.mbox` (one row per message), mailbox JSON |

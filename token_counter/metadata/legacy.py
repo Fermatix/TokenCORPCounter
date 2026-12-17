@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import re
+from html.parser import HTMLParser
 from email import policy
 from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
@@ -1016,4 +1017,103 @@ def handle_msg(src: Source, rel: str, facts: Facts) -> bool:
     return True
 
 
-HANDLERS = [handle_email, handle_msg, handle_json, handle_jsonl, handle_xml]
+
+# --- Telegram Desktop HTML export ---------------------------------------------------------
+
+_TG_PAGE = re.compile(r"(?:^|/)messages\d*\.html?$", re.I)
+_TG_DATE = re.compile(r"(\d{2})\.(\d{2})\.(\d{4}) (\d{2}):(\d{2}):(\d{2})(?: UTC([+-]\d{2}):?(\d{2}))?")
+_TG_REPLY = re.compile(r"go_to_message(-?\d+)")
+
+
+class _TelegramHTML(HTMLParser):
+    """Streams one messages*.html page; only message structure is kept, never text."""
+
+    def __init__(self, ctx: _Ctx, channel: str):
+        super().__init__(convert_charrefs=True)
+        self.ctx, self.channel = ctx, channel
+        self.stack: list[set[str]] = []  # classes of open divs
+        self.message = None  # current message: dict
+        self.depth = 0  # stack depth of the current message div
+        self.author = None  # last author, inherited by "joined" messages
+        self.name: list[str] | None = None
+        self.seen = False
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "a" and self.message is not None:
+            match = _TG_REPLY.search(a.get("href") or "")
+            if match and self._inside("reply_to"):
+                self.message["parent"] = match.group(1)
+            return
+        if tag != "div":
+            return
+        classes = set((a.get("class") or "").split())
+        self.stack.append(classes)
+        if "message" in classes and "default" in classes:
+            self._finish()
+            self.seen = True
+            ident = (a.get("id") or "").removeprefix("message")
+            self.message = {"id": ident or None, "parent": None, "files": 0, "date": None,
+                            "author": self.author if "joined" in classes else None}
+            self.depth = len(self.stack)
+        elif "message" in classes:  # service events are not messages
+            self._finish()
+        elif self.message is not None:
+            if "date" in classes and "details" in classes and self.message["date"] is None:
+                self.message["date"] = a.get("title")
+            elif "from_name" in classes and not self._inside("forwarded"):
+                self.name = []
+            elif "media_wrap" in classes:
+                self.message["files"] += 1
+
+    def handle_endtag(self, tag):
+        if tag != "div" or not self.stack:
+            return
+        if self.name is not None:
+            self.author = " ".join("".join(self.name).split()) or None
+            if self.message is not None:
+                self.message["author"] = self.author
+            self.name = None
+        self.stack.pop()
+        if self.message is not None and len(self.stack) < self.depth:
+            self._finish()
+
+    def handle_data(self, data):
+        if self.name is not None and len(self.name) < 64:
+            self.name.append(data)
+
+    def _inside(self, name: str) -> bool:
+        return any(name in classes for classes in self.stack[self.depth:])
+
+    def _finish(self):
+        m, self.message = self.message, None
+        if m is None:
+            return
+        date = None
+        match = _TG_DATE.search(m["date"] or "")
+        if match:
+            d, mo, y, h, mi, se, zh, zm = match.groups()
+            date = f"{y}-{mo}-{d}T{h}:{mi}:{se}" + (f"{zh}:{zm}" if zh else "")
+        _chat(self.ctx, "telegram", m["id"], self.channel, m["author"], date, m["files"], m["parent"])
+
+
+def handle_telegram_html(src: Source, rel: str, facts: Facts) -> bool:
+    if not _TG_PAGE.search(rel):
+        return False
+    head = src.head(8192)
+    if b"page_wrap" not in head or b"Telegram" not in head and b"history" not in head:
+        return False
+    path = src.path.replace("\\", "/")
+    channel = path.rsplit("/", 1)[0] if "/" in path else ""  # the chat folder of this page
+    ctx = _Ctx(facts)
+    parser = _TelegramHTML(ctx, channel)
+    with src.open() as raw:
+        stream = io.TextIOWrapper(raw, encoding="utf-8", errors="replace")
+        while chunk := stream.read(1 << 20):
+            parser.feed(chunk)
+    parser.close()
+    parser._finish()
+    return parser.seen
+
+
+HANDLERS = [handle_email, handle_msg, handle_json, handle_jsonl, handle_xml, handle_telegram_html]
