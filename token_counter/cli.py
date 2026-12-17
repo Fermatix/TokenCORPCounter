@@ -169,6 +169,8 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
         skip.update({cache_root().resolve(), (args.figma_model or default_model_path()).expanduser().resolve()})
         if out and out.suffix.lower() not in {".json", ".md", ".xlsx"}:
             skip.add(out.with_name(out.stem + ".figma.csv").resolve())
+    if args.metadata and out and out.suffix.lower() not in {".json", ".md", ".xlsx"}:
+        skip.add(out.with_name(out.stem + ".metadata.csv").resolve())
     files = list(iter_files(root, args.exclude, skip))
     if not files:
         print("No files found.", file=sys.stderr)
@@ -176,6 +178,7 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
 
     started = time.monotonic()
     results: list[list[Row]] = [[] for _ in files]
+    facts: dict = {}  # metadata merged per source as files finish, so only one copy stays in memory
     show_progress = sys.stderr.isatty()
     workers = min(max(1, args.workers), len(files))
     use_processes = args.languages and workers > 1 and len(files) > 1
@@ -186,6 +189,10 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
         for done, fut in enumerate(as_completed(futures), 1):
             i = futures[fut]
             results[i] = fut.result()
+            if args.metadata:
+                from .metadata.table import collect_facts
+
+                collect_facts(results[i], args.metadata_depth, facts)
             if show_progress:
                 print(f"\r\033[K[{done}/{len(files)}] {files[i][1][-80:]}", end="", file=sys.stderr, flush=True)
     if show_progress:
@@ -211,10 +218,15 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
     if args.metadata:
         from .metadata.table import build_rows, payload
 
-        table = build_rows(rows, stage=args.stage, languages_only=args.languages_only, depth=args.metadata_depth)
+        table = build_rows(rows, stage=args.stage, languages_only=args.languages_only, depth=args.metadata_depth,
+                           facts=facts)
         metadata = payload(table, stage=args.stage, languages_only=args.languages_only)
         recognized = sum(1 for record in table if record["platforms"])
         print(f"Metadata: {len(table)} sources, {recognized} with recognized records")
+        failed = [row for row in rows if row.meta_error]
+        if failed:
+            print(f"Metadata not parsed in {len(failed)} files (their records are missing from the table), "
+                  f"for example: {failed[0].path[-80:]}: {failed[0].meta_error}")
     print(f"Files: {len(files)}, report rows: {len(rows)}, time: {time.monotonic() - started:.1f} s")
     if out is not None:
         write_report(rows, out, with_base64=args.base64, with_languages=args.languages,

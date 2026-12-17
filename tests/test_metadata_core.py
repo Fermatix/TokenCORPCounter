@@ -49,11 +49,15 @@ class FactsTest(unittest.TestCase):
     def test_attachment_rule(self):
         self.assertEqual(inner_path("mm.zip!/files/f1/a.txt"), "files/f1/a.txt")
         self.assertEqual(inner_path("Drive/docs/a.txt"), "docs/a.txt")
-        self.assertTrue(is_attachment("mm.zip!/files/f1/a.txt", False))
-        self.assertFalse(is_attachment("mm.zip!/files.jsonl", False))
-        self.assertFalse(is_attachment("figma.zip!/files/KEY/comments.jsonl", False))
-        self.assertTrue(is_attachment("figma.zip!/files/KEY/thumbnail", False))
-        self.assertTrue(is_attachment("yt.zip!/issues/2-1/files/9-1/a.pdf", False))
+        mm, figma, yt = {"mattermost"}, {"figma"}, {"youtrack"}
+        self.assertTrue(is_attachment("mm.zip!/files/f1/a.txt", False, mm))
+        # An ordinary files/ folder is main content unless the exporter layout was recognized.
+        self.assertFalse(is_attachment("Drive/docs/files/2024/report.docx", False))
+        self.assertFalse(is_attachment("repo.zip!/src/files/util/helpers.py", False, figma))
+        self.assertFalse(is_attachment("mm.zip!/files.jsonl", False, mm))
+        self.assertFalse(is_attachment("figma.zip!/files/KEY/comments.jsonl", False, figma | mm))
+        self.assertTrue(is_attachment("figma.zip!/files/KEY/thumbnail", False, figma))
+        self.assertTrue(is_attachment("yt.zip!/issues/2-1/files/9-1/a.pdf", False, yt))
         self.assertTrue(is_attachment("Export/Вложения/a.pdf", False))
         self.assertFalse(is_attachment("Export/docs/a.pdf", False))
         self.assertTrue(is_attachment("Export/docs/a.png", True))
@@ -92,9 +96,11 @@ class DepthTest(unittest.TestCase):
 
         self.assertEqual(source_at("a.zip!/slack/x.json", 1), "a.zip")
         self.assertEqual(source_at("a.zip!/slack/x.json", 2), "a.zip!/slack/")
-        self.assertEqual(source_at("a.zip!/top.json", 2), "a.zip!/top.json")
+        self.assertEqual(source_at("a.zip!/top.json", 2), "a.zip!/")  # a file stays with its archive
         self.assertEqual(source_at("Folder/sub/x/y.txt", 2), "Folder/sub/")
         self.assertEqual(source_at("file.txt", 3), "file.txt")
+        self.assertEqual(source_at("Box/f.txt", 2), "Box/")
+        self.assertEqual(source_at("mail.mbox!/00001.eml", 2), "mail.mbox!/")
 
     def test_rows_split_by_depth(self):
         rows = [Row("Box/a/x.txt", "text", "txt", "text", 1), Row("Box/b/y.txt", "text", "txt", "text", 2)]
@@ -138,6 +144,50 @@ class OutputTest(unittest.TestCase):
             rows = list(csv.DictReader(f))
         self.assertEqual(rows[0]["source"], "notes/")
         self.assertFalse(self.run_cli("n.csv", "--no-metadata").with_name("n.metadata.csv").exists())
+
+    def test_no_metadata_xlsx_has_only_the_previous_sheets_and_comments(self):
+        from openpyxl import load_workbook
+
+        book = load_workbook(self.run_cli("n.xlsx", "--no-metadata"))
+        self.assertEqual(book.sheetnames, ["sources", "files", "categories"])
+        self.assertIsNone(book["sources"]["A1"].comment)  # metadata definitions stay on metadata sheets
+        book = load_workbook(self.run_cli("m.xlsx"))
+        self.assertIn("main content", book["metadata"]["P1"].comment.text + book["metadata"]["O1"].comment.text)
+
+    def test_csv_report_inside_the_input_is_not_counted_again(self):
+        out = self.data / "r.csv"
+        for _ in range(2):
+            self.assertEqual(cli.main(["--path", str(self.data), "--out", str(out), "--no-languages"]), 0)
+        with out.with_name("r.metadata.csv").open(encoding="utf-8-sig") as f:
+            self.assertEqual([r["source"] for r in csv.DictReader(f)], ["notes/"])
+
+    def test_process_pool_carries_facts(self):
+        (self.data / "mail.eml").write_text(
+            "From: a@example.com\nDate: Tue, 02 Jan 2024 10:00:00 +0000\nMessage-ID: <1@example.com>\n\nHello there\n",
+            encoding="utf-8")
+        out = self.tmp / "p.json"
+        self.assertEqual(cli.main(["--path", str(self.data), "--out", str(out), "--workers", "2"]), 0)
+        rows = {r["source"]: r for r in json.loads(out.read_text(encoding="utf-8"))["metadata"]["rows"]}
+        self.assertEqual((rows["mail.eml"]["emails"], rows["mail.eml"]["metadata_errors"]), (1, 0))
+
+    def test_complete_only_when_every_export_reports_no_gaps(self):
+        a = Facts()
+        a.unique("jira", "task", "1")
+        a.reported("jira", "complete")
+        self.assertEqual(a.status(), "complete")
+        b = Facts()
+        b.unique("mattermost", "message", "m")
+        b.reported("mattermost", "unchecked")
+        a.merge(b)
+        self.assertIsNone(a.status())
+        c = Facts()
+        c.unique("slack", "message", "x")
+        d = Facts()
+        d.reported("jira", "complete")
+        c.merge(d)
+        self.assertIsNone(c.status())  # slack has no exporter report
+        c.gap("unavailable: x")
+        self.assertEqual(c.status(), "partial")
 
 
 if __name__ == "__main__":

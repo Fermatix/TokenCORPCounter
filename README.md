@@ -110,7 +110,7 @@ A previously aggregated catalog CSV contains no original file contents. To obtai
 
 ## Metadata table
 
-Every report also gets a metadata table, schema `corp-metadata-report/1`: one row per source (the same sources as the `sources` sheet; `--metadata-depth 2` splits each of them into its subfolders, also inside archives, when one folder holds several exports). It describes what an export contains, so that it can be loaded into a catalog or CRM without opening the files again. `--no-metadata` turns it off.
+Every report also gets a metadata table, schema `corp-metadata-report/1`: one row per source (the same sources as the `sources` sheet). When one folder or archive holds several exports in subfolders, `--metadata-depth 2` makes each subfolder a source, also inside archives; files above that level stay with the folder or archive that contains them. Do not use it for a single export: its own subfolders would become separate rows. It describes what an export contains, so that it can be loaded into a catalog or CRM without opening the files again. `--no-metadata` turns it off.
 
 - `.xlsx`: sheet `metadata` (the table) and sheet `metadata_columns` (definitions, units, schema, tokenizer, stage and run time).
 - `.json`: a `metadata` section with `schema`, `tool`, `generated_at`, `tokenizer`, `stage`, `columns` and `rows`.
@@ -131,17 +131,17 @@ Rules:
 - Records are counted once by their ID, also when an exporter writes the same record into several files (for example all issues and the same issues per project). Records without an ID are counted as they appear.
 - Participants, assignees and authors are distinct IDs of one platform. They are left empty when a source mixes platforms: one person has a different ID in each system. IDs are hashed in memory and never written to the report.
 - The period (`start_date`, `end_date`) uses creation times of recognized records: messages, issues, comments, pages, e-mails. Times with a zone are converted to UTC; times without one are taken as written. Files without records give no period.
-- `export_status` and `export_notes` come from the exporter's own `report.json` (DataExporter). `partial` means the exporter reported gaps, `complete` that it reported none; empty means no exporter report. Notes are short labels, without IDs, file names or URLs.
-- Main content and attachments: in addition to the token sheets' rule (attachment folders, e-mail attachments, standalone images, media and binaries), the metadata table treats exporter attachment paths as attachments, such as Mattermost `files/<id>/<name>`, YouTrack `issues/<id>/files/` and Figma renders. The token sheets keep their own rule; `clean_tokens_with_attachments` and `raw_tokens_with_attachments` equal the `sources` sheet.
-- `metadata_errors` counts files of a recognized format that could not be parsed; their records are missing from the counts.
+- `export_status` and `export_notes` come from the exporter's own `report.json` (DataExporter). `partial` means an exporter reported gaps; `complete` that every recognized export in the source reported none; empty means no exporter report, or one that does not state completeness (a quick export). Notes are short labels, without IDs, file names or URLs.
+- Main content and attachments: in addition to the token sheets' rule (attachment folders, e-mail attachments, standalone images, media and binaries), the metadata table treats exporter attachment paths as attachments when that exporter was recognized in the source, such as Mattermost `files/<id>/<name>`, YouTrack `issues/<id>/files/` and Figma renders. The token sheets keep their own rule; `clean_tokens_with_attachments` and `raw_tokens_with_attachments` equal the `sources` sheet.
+- `metadata_errors` counts files of a recognized format that could not be parsed; their records are missing from the counts. The console names the first such file.
 
 | Column | Unit | Meaning |
 |---|---|---|
-| `source` | text | A folder or file directly inside --path. An archive in the root is one source. |
+| `source` | text | A folder or file directly inside --path; an archive in the root is one source. With --metadata-depth N, folders and archives N levels deep. |
 | `platforms` | text | Recognized export formats, comma separated. Empty: only files, no recognized records. |
 | `data_type` | text | Data type implied by the recognized platforms. Empty when no records were recognized. |
 | `stage` | text | --stage given at run time: original or anonymized. Empty when not given. |
-| `export_status` | text | partial: the exporter reported gaps; complete: the exporter reported none; empty: no exporter report was found. |
+| `export_status` | text | partial: an exporter reported gaps; complete: every recognized export reported none; empty: no exporter report, or a report that does not state completeness (for example a quick export). |
 | `export_mode` | text | Exporter mode such as quick or full, when reported. |
 | `export_notes` | text | Gaps reported by the exporter, shortened. |
 | `clean_tokens_with_attachments` | tokens | Same as clean_with_attachments on the sources sheet. |

@@ -19,7 +19,8 @@ DATA_TYPES = {
 # (key, label, unit, group, definition). Order is the column order of the table.
 COLUMNS: list[tuple[str, str, str, str, str]] = [
     ("source", "Source", "text", "identity",
-     "A folder or file directly inside --path. An archive in the root is one source."),
+     "A folder or file directly inside --path; an archive in the root is one source. "
+     "With --metadata-depth N, folders and archives N levels deep."),
     ("platforms", "Platforms", "text", "identity",
      "Recognized export formats, comma separated. Empty: only files, no recognized records."),
     ("data_type", "Data type", "text", "identity",
@@ -27,8 +28,8 @@ COLUMNS: list[tuple[str, str, str, str, str]] = [
     ("stage", "Stage", "text", "identity",
      "--stage given at run time: original or anonymized. Empty when not given."),
     ("export_status", "Export status", "text", "identity",
-     "partial: the exporter reported gaps; complete: the exporter reported none; "
-     "empty: no exporter report was found."),
+     "partial: an exporter reported gaps; complete: every recognized export reported none; "
+     "empty: no exporter report, or a report that does not state completeness (for example a quick export)."),
     ("export_mode", "Export mode", "text", "identity", "Exporter mode such as quick or full, when reported."),
     ("export_notes", "Export gaps", "text", "identity", "Gaps reported by the exporter, shortened."),
     ("clean_tokens_with_attachments", "Clean tokens incl. attachments", "tokens", "volume",

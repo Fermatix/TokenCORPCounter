@@ -20,6 +20,7 @@ T1 = 1704110400  # 2024-01-01T12:00:00Z
 T2 = 1704196800  # 2024-01-02T12:00:00Z
 T3 = 1704283200  # 2024-01-03T12:00:00Z
 T4 = 1706788800  # 2024-02-01T12:00:00Z
+MM1, MM2, MM3 = ("a" * 25 + "1", "a" * 25 + "2", "a" * 25 + "3")  # Mattermost IDs: 26 characters
 
 
 def run(files: dict[str, object]) -> dict[str, dict]:
@@ -40,9 +41,9 @@ def run(files: dict[str, object]) -> dict[str, dict]:
             main(["--path", str(root), "--out", str(out), "--no-languages"])
         payload = json.loads(out.read_text(encoding="utf-8"))
     rows = {row["source"].rstrip("/"): row for row in payload["metadata"]["rows"]}
-    notes = [f.get("note") for f in payload["files"] if "metadata not" in (f.get("note") or "")]
-    if notes:
-        raise AssertionError(f"metadata errors: {notes}")
+    errors = {source: row["metadata_errors"] for source, row in rows.items() if row["metadata_errors"] != 0}
+    if errors:
+        raise AssertionError(f"metadata errors: {errors}")
     return rows
 
 
@@ -68,7 +69,7 @@ SLACK_REPLY = {"type": "message", "ts": f"{T1 + 60}.000200", "user": "U2", "text
 SLACK = {
     "slack/general/2024-01-01.json": [
         SLACK_ROOT, SLACK_REPLY,
-        {"type": "message", "subtype": "channel_join", "ts": f"{T1 + 90}.0", "user": "U3", "text": "joined"},
+        {"type": "message", "subtype": "channel_join", "ts": f"{T1 + 90}.000000", "user": "U3", "text": "joined"},
     ],
     # The root repeats in the next day file: counted once.
     "slack/general/2024-01-02.json": [{"type": "message", "ts": f"{T2}.000300", "user": "U1", "text": "x"},
@@ -140,20 +141,22 @@ class LegacyChats(unittest.TestCase):
                     "replies": 1, "message_participants": 2, "message_attachments": 0}
         self.assertEqual(pick(rows["late.json"], *CHAT), expected)
         self.assertEqual(pick(rows["early.json"], *CHAT), expected)
+        # Channel and thread are not measured at all then: empty cells, not zeros.
         self.assertEqual(pick(rows["unscoped.json"], *CHAT), dict(
-            expected, chats=0, messages=2, threads=0, replies=1))
+            expected, chats=None, messages=2, threads=None, replies=1))
 
     def test_discord_chat_exporter(self):
         def message(mid, ts, author, kind="Default", **extra):
-            return {"id": mid, "type": kind, "timestamp": ts, "content": "text", "author": {"id": author},
+            return {"id": mid, "type": kind, "timestamp": ts, "content": "text",
+                    "author": {"id": author, "name": "user", "isBot": False},
                     "attachments": [], "embeds": [], "reactions": [], **extra}
 
         messages = [
-            message("900000000000000001", "2024-01-01T12:00:00+00:00", "a1",
+            message("900000000000000001", "2024-01-01T12:00:00+00:00", "700000000000000001",
                     attachments=[{"id": "f1", "url": "https://cdn.example.com/f1"}]),
-            message("900000000000000002", "2024-01-02T12:00:00+00:00", "a2", "Reply",
+            message("900000000000000002", "2024-01-02T12:00:00+00:00", "700000000000000002", "Reply",
                     reference={"messageId": "900000000000000001", "channelId": "c1"}),
-            message("900000000000000003", "2024-01-02T12:30:00+00:00", "a3", "GuildMemberJoin"),
+            message("900000000000000003", "2024-01-02T12:30:00+00:00", "700000000000000003", "GuildMemberJoin"),
         ]
         late = [dict(m, id=m["id"].replace("9000", "8000")) for m in messages]
         late[1]["reference"] = {"messageId": "800000000000000001"}
@@ -185,11 +188,11 @@ class LegacyChats(unittest.TestCase):
                 {"type": "version", "version": 1}, {"type": "team", "team": {"name": "team-1"}},
                 {"type": "user", "user": {"username": "user-1"}}, post, direct, post, "{not json"),
             "mm-posts.jsonl": jsonl(
-                {"id": "p1", "user_id": "u1", "channel_id": "ch1", "create_at": T1 * 1000, "message": "root",
+                {"id": MM1, "user_id": "u1", "channel_id": "ch1", "create_at": T1 * 1000, "message": "root",
                  "root_id": "", "file_ids": ["f1"]},
-                {"id": "p2", "user_id": "u2", "channel_id": "ch1", "create_at": T2 * 1000, "message": "reply",
-                 "root_id": "p1"},
-                {"id": "p3", "user_id": "u3", "channel_id": "ch1", "create_at": T2 * 1000, "message": "joined",
+                {"id": MM2, "user_id": "u2", "channel_id": "ch1", "create_at": T2 * 1000, "message": "reply",
+                 "root_id": MM1},
+                {"id": MM3, "user_id": "u3", "channel_id": "ch1", "create_at": T2 * 1000, "message": "joined",
                  "type": "system_join_channel"}),
         })
         self.assertEqual(pick(rows["mattermost"], *CHAT), {
@@ -201,6 +204,21 @@ class LegacyChats(unittest.TestCase):
             "platforms": "mattermost", "data_type": "Messenger", "chats": 1, "messages": 2, "threads": 1,
             "replies": 1, "message_participants": 2, "message_attachments": 1})
 
+    def test_slack_path_on_export_root(self):
+        # --path on the export root: every channel folder is a source, rel has no folder.
+        files = {name.split("/", 1)[1]: data for name, data in SLACK.items()}
+        files["2024-01-05.json"] = [{"type": "message", "ts": f"{T1}.000100", "user": "U1"},
+                                    {"type": "message", "ts": f"{T1 + 1}.000100", "user": "U2",
+                                     "thread_ts": f"{T1}.000100"}]
+        rows = run(files)
+        self.assertEqual(pick(rows["general"], *CHAT), {
+            "platforms": "slack", "data_type": "Messenger", "chats": 1, "messages": 3, "threads": 1,
+            "replies": 1, "message_participants": 2, "message_attachments": 2})
+        self.assertEqual((rows["random"]["chats"], rows["random"]["messages"]), (1, 1))
+        # A day file outside any channel folder: messages are counted, channel and thread are unknown.
+        self.assertEqual(pick(rows["2024-01-05.json"], "chats", "messages", "threads", "replies"),
+                         {"chats": None, "messages": 2, "threads": None, "replies": 1})
+
     def test_people_are_not_added_across_platforms(self):
         files = {"mixed/" + name.split("/", 1)[1]: data for name, data in SLACK.items()}
         files["mixed/telegram/result.json"] = TELEGRAM
@@ -211,7 +229,7 @@ class LegacyChats(unittest.TestCase):
         self.assertEqual((row["messages"], row["chats"], row["replies"]), (4 + 3, 2 + 2, 1 + 1))
 
     def test_no_replies_is_a_measured_zero(self):
-        row = run({"quiet/general/2024-01-01.json": [{"type": "message", "ts": f"{T1}.1", "user": "U1"}]})["quiet"]
+        row = run({"quiet/general/2024-01-01.json": [{"type": "message", "ts": f"{T1}.100000", "user": "U1"}]})["quiet"]
         self.assertEqual((row["messages"], row["replies"], row["threads"], row["message_attachments"]), (1, 0, 0, 0))
         self.assertIsNone(row["tasks"])
 
@@ -543,6 +561,58 @@ class LegacyRecognition(unittest.TestCase):
         self.assertIsNone(row["platforms"])
         self.assertIsNone(row["messages"])
         self.assertIsNone(row["dated_records"])
+
+    def test_similar_logs_and_json_are_not_platforms(self):
+        rows = run({
+            "logs/app.jsonl": jsonl(
+                # Looks like a Mattermost post, but IDs are not Mattermost IDs and post-only fields are absent.
+                {"id": "1", "message": "started", "user_id": "u1", "channel_id": "c1", "create_at": T1 * 1000},
+                {"id": "2", "message": "stopped", "user_id": "u1", "channel_id": "c1", "create_at": T2 * 1000,
+                 "level": "info"},
+                # Close-like without Close ID prefixes.
+                {"id": "42", "date_created": "2024-01-01T12:00:00+00:00", "contacts": []},
+                {"id": "43", "date_created": "2024-01-01T12:00:00+00:00", "lead_id": "42"},
+                {"id": "lead_9", "date_created": "2024-01-01T12:00:00+00:00", "lead_id": "lead_1"},
+                # Slack-like without a Slack timestamp.
+                {"type": "message", "ts": "5", "user": "u1"},
+            ),
+            "logs/chat.json": {"messages": [
+                {"id": 1, "author": "user-1", "timestamp": "2024-01-01T12:00:00Z", "content": "x"},
+                {"id": "2", "author": {"id": "u2"}, "timestamp": "2024-01-01T12:00:00Z", "content": "y",
+                 "channel_id": "c1"},
+            ]},
+        })
+        self.assertIsNone(rows["logs"]["platforms"])
+        self.assertIsNone(rows["logs"]["messages"])
+
+    def test_id_keyed_dump_is_not_built_in_memory(self):
+        import tracemalloc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dump.json"
+            with path.open("w", encoding="utf-8") as fh:  # about 30 MB: {"<id>": {...}, ...}
+                fh.write("{")
+                for i in range(160000):
+                    record = {"name": f"n{i}", "tags": ["a", "b"], "value": i, "text": "x" * 100}
+                    fh.write(("," if i else "") + json.dumps(str(i)) + ":" + json.dumps(record))
+                fh.write("}")
+            self.assertGreater(path.stat().st_size, 25 << 20)
+            tracemalloc.start()
+            try:
+                found = legacy.handle_json(Source.from_file(path, "dump/dump.json"), "dump.json", Facts())
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        self.assertFalse(found)
+        # Building the whole object takes several times the file size.
+        self.assertLess(peak, 40 << 20)
+
+    def test_broken_json_after_records_is_a_metadata_error(self):
+        text = json.dumps({"name": "Chat", "type": "personal_chat", "id": 7,
+                           "messages": [tg_message(1, T1, "user1")] * 2})[:-40]
+        with self.assertRaises(AssertionError) as caught:
+            run({"cut.json": text})
+        self.assertIn("'cut.json': 1", str(caught.exception))
 
     def test_concatenated_json_objects_are_json_lines(self):
         text = jsonl({"id": "lead_1", "date_created": "2024-01-01T12:00:00+00:00", "contacts": []},

@@ -366,6 +366,23 @@ class DataExporterMetadataTest(unittest.TestCase):
         write_zip(data / "trello.zip", trello_members())
         write_zip(data / "youtrack.zip", youtrack_members())
         write_zip(data / "figma.zip", figma_members())
+        write_zip(data / "youtrack-empty.zip", {
+            "report.json": service_report("youtrack", {
+                "issues.jsonl": {"kind": "jsonl", "scope": "issues", "status": "read", "count": 0},
+                "articles.jsonl": {"kind": "jsonl", "scope": "articles", "status": "read", "count": 0},
+            }, []),
+            "issues.jsonl": "", "articles.jsonl": "",
+            "users.jsonl": jsonl({"$type": "User", "id": "1-1", "login": "user-1"})})
+        # One source holding two exports: the status is complete only if both reported no gaps.
+        jira_complete = {"report.json": jm_report("Jira", "full", "no_gaps_detected_in_requested_data"),
+                         **jira_members()}
+        for folder, mattermost in (
+                ("mixed-unchecked", jm_report("Mattermost", "quick", "quick_export_not_rechecked")),
+                ("mixed-complete", jm_report("Mattermost", "full", "no_gaps_detected_in_requested_data")),
+                ("mixed-partial", jm_report("Mattermost", "full", "review_gaps", {"unique_files_unavailable": 1}))):
+            (data / folder).mkdir()
+            write_zip(data / folder / "jira.zip", jira_complete)
+            write_zip(data / folder / "mattermost.zip", mm_members(mattermost))
         out = root / "r.json"
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             code = main(["--path", str(data), "--out", str(out), "--no-languages"])
@@ -380,12 +397,14 @@ class DataExporterMetadataTest(unittest.TestCase):
 
     def check(self, source: str, **expected):
         row = self.rows[source]
+        self.assertEqual(row["metadata_errors"], 0)
         self.assertEqual({key: row[key] for key in expected}, expected)
         return row
 
-    def test_no_parse_errors(self):
-        notes = [note for f in self.files for note in (f.get("notes") or []) if "metadata" in str(note)]
-        self.assertEqual(notes, [])
+    def test_no_metadata_errors(self):
+        self.assertEqual(len(self.rows), 15)
+        self.assertEqual({source: row["metadata_errors"] for source, row in self.rows.items()},
+                         dict.fromkeys(self.rows, 0))
 
     def test_jira(self):
         self.check("jira.zip", platforms="jira", data_type="Task tracker",
@@ -461,6 +480,20 @@ class DataExporterMetadataTest(unittest.TestCase):
                    documents=1, doc_comments=1, doc_participants=2, doc_attachments=1,
                    start_date="2021-03-01", end_date="2021-05-02", dated_records=7, undated_records=0)
 
+    def test_youtrack_empty_collections_are_measured_zeros(self):
+        self.check("youtrack-empty.zip", platforms="youtrack", export_status="complete",
+                   tasks=0, projects=0, task_comments=0, documents=0, doc_comments=0,
+                   dated_records=None, start_date=None, messages=None)
+
+    def test_mixed_source_status(self):
+        for folder, status in (("mixed-unchecked/", None), ("mixed-complete/", "complete"),
+                               ("mixed-partial/", "partial")):
+            with self.subTest(folder=folder):
+                self.check(folder, platforms="jira, mattermost", export_status=status,
+                           tasks=3, messages=5, dated_records=11)
+        self.check("mixed-unchecked/", export_mode="full, quick")
+        self.check("mixed-partial/", export_notes="unique files unavailable: 1")
+
     def test_figma(self):
         self.check("figma.zip", platforms="figma", data_type="Design", export_status="complete",
                    documents=2, doc_comments=3, doc_participants=4, doc_attachments=None,
@@ -494,6 +527,54 @@ class HandlerTest(unittest.TestCase):
     def test_other_report_json_is_ignored(self):
         handled, _ = self.run_handler("report.json", json.dumps({"source": "other", "resources": {}}))
         self.assertFalse(handled)
+
+    def test_dataexporter_members_without_entities_are_claimed(self):
+        page = jsonl({"id": "1001", "title": "Old", "spaceId": "1", "createdAt": "2001-01-01T00:00:00Z",
+                      "authorId": "u-z", "version": {"number": 1, "authorId": "u-z"}})
+        for rel in ("pages/1001/versions/1/detail.jsonl", "pages/1001/versions/1/content.jsonl",
+                    "blogposts/2001/versions/1/content.jsonl", "footer-comments/5001/versions/1/content.jsonl",
+                    "whiteboards/9/detail.jsonl", "databases/9/entries.jsonl", "custom-content/9/detail.jsonl",
+                    "folders/9/direct-children.jsonl", "embeds/9/detail.jsonl", "inventory/tasks.jsonl",
+                    "spaces/1/detail.jsonl", "site/audit.jsonl", f"boards/{B1}/lists.jsonl",
+                    "workspaces/w1/members.jsonl", "inventory/post/id-p1/edit_history.jsonl"):
+            with self.subTest(rel=rel):
+                handled, facts = self.run_handler(rel, page)
+                self.assertTrue(handled)
+                self.assertTrue(facts.empty())
+
+    def test_user_files_inside_layouts_are_left_to_other_handlers(self):
+        for rel in ("attachments/7001/files/1/data.jsonl", "issues/2-1/files/5-1/data.jsonl",
+                    f"boards/{B1}/cards/{C1}/attachments/a1/data.jsonl"):
+            with self.subTest(rel=rel):
+                handled, _ = self.run_handler(rel, jsonl({"id": "x", "text": "user data"}))
+                self.assertFalse(handled)
+
+    def test_youtrack_children_need_youtrack_records(self):
+        foreign = jsonl({"id": "c-1", "body": "comment of another tracker", "created": "2020-01-01T00:00:00Z"})
+        for rel in ("issues/abc/comments.jsonl", "issues/abc/attachments.jsonl", "articles/abc/comments.jsonl",
+                    "issues/abc/activities.jsonl", "users.jsonl"):
+            with self.subTest(rel=rel):
+                handled, facts = self.run_handler(rel, foreign)
+                self.assertFalse(handled)
+                self.assertTrue(facts.empty())
+        handled, facts = self.run_handler("issues/2-1/activities.jsonl",
+                                          jsonl({"$type": "CommentActivityItem", "id": "2-1.0-1"}))
+        self.assertTrue(handled)
+        self.assertTrue(facts.empty())
+
+    def test_oversized_line_is_skipped(self):
+        from token_counter.metadata import dataexporter
+
+        post = MM_POSTS["ch-1"][0]
+        content = jsonl(post) + jsonl({**post, "id": "big", "message": "x" * 200}) + jsonl(MM_POSTS["ch-1"][2])
+        old = dataexporter._MAX_LINE
+        dataexporter._MAX_LINE = len(jsonl(post)) + 20
+        try:
+            handled, facts = self.run_handler("posts.jsonl", content)
+        finally:
+            dataexporter._MAX_LINE = old
+        self.assertTrue(handled)
+        self.assertEqual(facts.value("message"), 2)
 
     def test_template_hides_ids_and_names(self):
         self.assertEqual(_template("boards/abc/cards/def/attachments/xyz/Plan.pdf"),

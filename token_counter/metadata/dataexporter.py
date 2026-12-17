@@ -37,10 +37,20 @@ def _root(rel: str, name: str) -> bool:
     return not any(part in _EXPORT_DIRS for part in rel[: -len(name) - 1].split("/"))
 
 
+_MAX_LINE = 64 << 20  # one JSON Lines row; longer rows are skipped
+
+
 def _records(src: Source) -> Iterator[dict]:
-    """JSON objects of a JSONL file, read line by line; broken lines are skipped."""
+    """JSON objects of a JSONL file, read line by line; broken and oversized lines are skipped."""
     with src.open() as stream:
-        for line in stream:
+        while True:
+            line = stream.readline(_MAX_LINE)
+            if not line:
+                return
+            if len(line) == _MAX_LINE and not line.endswith(b"\n"):
+                while (rest := stream.readline(_MAX_LINE)) and not rest.endswith(b"\n"):
+                    pass
+                continue
             line = line.strip()
             if not line:
                 continue
@@ -280,18 +290,27 @@ def _yt_user(user) -> str | None:
     return user.get("id") or user.get("login") or None
 
 
+_YT_ID = re.compile(r"\d+-\d+")  # YouTrack database IDs look like 2-15
+
+
+def _yt_shape(record: dict) -> bool:
+    value = record.get("id")
+    return isinstance(value, str) and _YT_ID.fullmatch(value) is not None and "fields" not in record
+
+
 def _is_youtrack(kind: str) -> Callable[[dict], bool]:
     def test(record: dict) -> bool:
-        if not record.get("id"):
+        if not _yt_shape(record):
             return False
         if "$type" in record:
             return record["$type"] == kind
-        return "idReadable" in record and "fields" not in record
+        return "idReadable" in record
     return test
 
 
 def _is_youtrack_child(record: dict) -> bool:
-    return bool(record.get("id")) and "fields" not in record and "channel_id" not in record
+    # YouTrack always returns $type; together with an N-N ID this rules out other trackers.
+    return _yt_shape(record) and isinstance(record.get("$type"), str)
 
 
 def _yt_issues(records, facts: Facts) -> None:
@@ -445,7 +464,7 @@ def _parse_report(src: Source) -> dict | None:
     import ijson
 
     info = {"findings": {}, "notes": [], "outcomes": Counter(), "gaps": Counter(), "resources": False,
-            "interrupted": False}
+            "interrupted": False, "collections": {}}
     current: str | None = None  # resource path being read
     status = http = None
 
@@ -465,6 +484,8 @@ def _parse_report(src: Source) -> dict | None:
                         status = http = None
                 elif current is not None and prefix == f"resources.{current}.status" and event == "string":
                     status = value
+                    if current in _ROOT_COLLECTIONS:
+                        info["collections"][current] = value
                 elif current is not None and prefix == f"resources.{current}.http_status" and event == "number":
                     http = int(value)
                 elif prefix in ("source", "schema_version", "mode", "outcome") and event in ("string", "number"):
@@ -482,21 +503,38 @@ def _parse_report(src: Source) -> dict | None:
     return info
 
 
+# Entities each platform measures. A report of a successful run marks them as measured, so an
+# empty but read collection (a 0-byte issues.jsonl is never handed to a handler) shows 0, not empty.
+_MEASURED = {
+    "jira": _JIRA_TASK, "mattermost": _MM_MESSAGES, "confluence": _CONFLUENCE_DOCS, "trello": _TRELLO_TASK,
+    "figma": _FIGMA_DOCS,
+}
+# YouTrack: root collections whose read status decides which entity group was measured.
+_ROOT_COLLECTIONS = {"issues.jsonl": _YT_TASK, "articles.jsonl": _YT_DOCS}
+
+
 def _report(src: Source, facts: Facts) -> bool:
     info = _parse_report(src)
     if info is None:
         return False
     source = str(info.get("source") or "").strip().lower()
     if source in _REPORT_PLATFORMS and "schema_version" in info:
-        _jm_report(info, facts)
+        _measured(facts, source, *_MEASURED[source])
+        _jm_report(source, info, facts)
         return True
     if source in _SERVICES and (info["resources"] or info["outcomes"]):
-        _service_report(info, facts)
+        if source == "youtrack":
+            for path, status in info["collections"].items():
+                if status in ("read", "partial"):
+                    _measured(facts, source, *_ROOT_COLLECTIONS[path])
+        else:
+            _measured(facts, source, *_MEASURED[source])
+        _service_report(source, info, facts)
         return True
     return False
 
 
-def _jm_report(info: dict, facts: Facts) -> None:
+def _jm_report(platform: str, info: dict, facts: Facts) -> None:
     mode = str(info.get("mode") or "").lower()
     if mode in ("quick", "full"):
         facts.modes.add(mode)
@@ -507,12 +545,16 @@ def _jm_report(info: dict, facts: Facts) -> None:
         facts.gap(f"{key.replace('_', ' ')}: {number}")
     if outcome == "review_gaps" and not info["findings"]:
         facts.gap("exporter reported gaps to review")
-    if outcome == "no_gaps_detected_in_requested_data" and not facts.partial:
-        facts.complete = True
-    # quick_export_not_rechecked: nothing was verified, so the status stays unknown (mode shows quick).
+    if facts.partial:
+        facts.reported(platform, "partial")
+    elif outcome == "no_gaps_detected_in_requested_data":
+        facts.reported(platform, "complete")
+    else:
+        # quick_export_not_rechecked (or an unknown outcome): nothing was verified.
+        facts.reported(platform, "unchecked")
 
 
-def _service_report(info: dict, facts: Facts) -> None:
+def _service_report(platform: str, info: dict, facts: Facts) -> None:
     gaps: Counter = info["gaps"]
     for (status, template, http), number in sorted(gaps.items(), key=lambda item: (-item[1], item[0][1])):
         text = f"{status}: {template}" + (f" (HTTP {http})" if http else "")
@@ -529,8 +571,7 @@ def _service_report(info: dict, facts: Facts) -> None:
         labels[label] += 1
     for label, number in labels.most_common():
         facts.gap(label + (f" x{number}" if number > 1 else ""))
-    if not facts.partial:
-        facts.complete = True
+    facts.reported(platform, "partial" if facts.partial else "complete")
 
 
 # --------------------------------------------------------------------------- dispatch
@@ -563,11 +604,22 @@ _YT_CHILD = _re(r"(issues|articles)/[^/]+/(comments|attachments|customFields)\.j
 _FIGMA_FILE = _re(r"files/([^/]+)/(document|meta|comments|versions)\.jsonl")
 _FIGMA_OTHER = _re(r"files/[^/]+/(?:renders|fills|components|component_sets|styles|dev_resources|"
                    r"variables/[^/]+|reactions/[^/]+|versions/[^/]+)\.jsonl")
-# Supplemental DataExporter collections without table entities; claimed so that no generic
-# handler reads them as messages or issues (edit_history holds old post versions).
-_CLAIMED = re.compile(
-    _A + r"inventory/(?:site|team|channel|user|post|emoji|projects|issues)/|" + _A + r"files\.jsonl$|"
-    + _A + r"channels\.jsonl$")
+# Other JSONL members of DataExporter layouts carry no table entities, or repeat recorded ones
+# (old page versions, whiteboards, Mattermost edit history). They are claimed, so that no generic
+# handler counts them as documents, messages or issues.
+_CLAIMED = re.compile("|".join(_A + pattern for pattern in (
+    r"inventory/", r"site/", r"member/", r"(?:files|channels)\.jsonl$", r"channels/[^/]+/",
+    r"(?:pages|blogposts|footer-comments|inline-comments|attachments|custom-content|whiteboards|databases|"
+    r"folders|embeds|spaces|groups|teams|workspaces|boards)/[^/]+/",
+)))
+# YouTrack layouts use generic names; they are claimed only when the content has a YouTrack $type.
+_YT_CLAIMED = re.compile("|".join(_A + pattern for pattern in (
+    r"(?:issues|articles|agiles|users|groups)/[^/]+/", r"admin/", r"articles/activities\.jsonl$", r"users/me\.jsonl$",
+    r"(?:users|groups|roles|assignedRoles|permissions|issueLinkTypes|savedQueries|tags|agiles)\.jsonl$",
+)))
+# Attachments and other user files inside those layouts: their contents belong to other handlers.
+_USER_FILES = re.compile(_A + r"(?:(?:attachments|issues|articles)/[^/]+/files/|cards/[^/]+/attachments/[^/]+/|"
+                         r"member/assets/)")
 _DUPLICATE_CSV = re.compile(_A + r"(?:issues|messages|projects/[^/]+)\.csv$")
 
 
@@ -680,7 +732,15 @@ def handle(src: Source, rel: str, facts: Facts) -> bool:
     if _FIGMA_OTHER.search(rel):
         return True
 
-    return bool(_CLAIMED.search(rel))
+    # --- claimed members without entities
+    if _USER_FILES.search(rel):
+        return False
+    if _CLAIMED.search(rel):
+        return True
+    if _YT_CLAIMED.search(rel):
+        first = next(_records(src), None)
+        return first is not None and isinstance(first.get("$type"), str)
+    return False
 
 
 HANDLERS: list = [handle]

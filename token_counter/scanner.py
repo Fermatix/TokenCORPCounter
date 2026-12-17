@@ -89,8 +89,8 @@ def _metadata(src: Source, kind: str, row: Row) -> None:
 
     try:
         row.meta, row.meta_error = extract(src, kind)
-    except OSError as error:
-        row.meta, row.meta_error = None, f"metadata not read: {_describe(error)}"
+    except OSError:
+        row.meta = None  # an unreadable file is already a read error of the token count
 
 
 def scan(src: Source, opts: Options) -> list[Row]:

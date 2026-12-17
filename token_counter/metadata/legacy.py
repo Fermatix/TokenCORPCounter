@@ -23,17 +23,23 @@ from .facts import Facts
 
 # Entities each record family measures. A recognized record marks all of them as measured
 # (count 0), so the table shows 0 instead of "not measured" when, for example, no replies exist.
-_CHAT = ("channel", "message", "thread", "reply", "message_author", "message_file")
+# Channel and thread are measured only where the channel is known (or IDs are global).
+_CHAT = ("message", "reply", "message_author", "message_file")
 _TASK = ("project", "task", "task_comment", "task_assignee", "task_author", "task_attachment")
 _WIKI = ("document", "doc_comment", "doc_author", "doc_attachment")
 
 _BOM = b"\xef\xbb\xbf"
 _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _MAX_DEPTH = 64
-_MAX_BUILD = 2_000_000  # JSON events per built record; larger values are skipped, not kept
+# Memory budget of one streamed object (its fields outside record collections), estimated as
+# a fixed cost per JSON value plus string lengths. Larger objects are skipped, not built.
+_MAX_RECORD_BYTES = 16 << 20
+_EVENT_COST = 64
+_SKIP = object()
 _MAX_LINE = 64 << 20  # one JSON Lines row
 _MAX_DEFERRED = 65536  # Telegram messages waiting for a chat ID declared after them
-_DAILY = re.compile(r"^(.+)/\d{4}-\d{2}-\d{2}\.json$", re.I)
+# Slack daily file: <channel>/<YYYY-MM-DD>.json. The channel is the parent folder name.
+_DAILY = re.compile(r"(?:^|/)([^/]+)/\d{4}-\d{2}-\d{2}\.json$", re.I)
 
 # Keys whose array values are record collections: streamed item by item.
 _COLLECTIONS = frozenset((
@@ -61,6 +67,13 @@ _TRELLO_CREATE = frozenset(("createCard", "copyCard", "convertToCardFromCheckIte
 _MAIL_KEYS = frozenset((
     "mailbox", "email_datetime", "direction", "sender", "recipient", "cc", "subject",
     "body_main", "body_quoted", "has_attachments",
+))
+_SLACK_TS = re.compile(r"\d{9,10}\.\d{6}")
+_MM_ID = re.compile(r"[a-z0-9]{26}")
+_SNOWFLAKE = re.compile(r"\d{15,20}")
+_CLOSE_ACTIVITIES = frozenset((
+    "Call", "Email", "EmailThread", "Meeting", "Note", "SMS", "WhatsAppMessage", "LeadStatusChange",
+    "OpportunityStatusChange", "TaskCompleted", "Created", "CustomActivity", "FormSubmission",
 ))
 _MESSAGE_ID = re.compile(r"<([^<>\s\x00-\x1f]{1,998})>")
 
@@ -103,6 +116,14 @@ def _rows(items):
 
 def _length(items) -> int:
     return len(items) if isinstance(items, list) else 0
+
+
+def _cost(value) -> int:
+    return _EVENT_COST + (len(value) if isinstance(value, str) else 0)
+
+
+def _snowflake(value) -> bool:
+    return (type(value) is int and value > 10 ** 14) or (isinstance(value, str) and bool(_SNOWFLAKE.fullmatch(value)))
 
 
 def _measure(facts: Facts, platform: str, entities) -> None:
@@ -155,8 +176,13 @@ def _unaddressed(f: Facts, platform: str, parent, files: int) -> None:
 
 
 def _address(f: Facts, platform: str, channel, message, parent, files: int, scoped: bool) -> None:
-    """Record a message by its key; a repeated message (also its replies and files) counts once."""
+    """Record a message by its key; a repeated message (also its replies and files) counts once.
+
+    Here the message is addressable: its channel is known, or its IDs are global (scoped=False).
+    """
+    _measure(f, platform, ("thread",))
     if channel is not None:
+        _measure(f, platform, ("channel",))
         f.unique(platform, "channel", channel)
     if message is None:
         _unaddressed(f, platform, parent, files)
@@ -191,7 +217,7 @@ def _chat(ctx: _Ctx, platform, message, channel, author, timestamp, files, paren
 
 
 def _slack(ctx: _Ctx, r: dict, env) -> bool:
-    if r.get("type") != "message" or "ts" not in r:
+    if r.get("type") != "message" or not (isinstance(r.get("ts"), str) and _SLACK_TS.fullmatch(r["ts"])):
         return False
     if r.get("subtype") in _SLACK_SERVICE:
         _measure(ctx.facts, "slack", _CHAT)
@@ -218,7 +244,10 @@ def _telegram(ctx: _Ctx, r: dict, env) -> bool:
 
 
 def _discord(ctx: _Ctx, r: dict, env, key) -> bool:
-    if "id" not in r or "author" not in r:
+    # Snowflake IDs and an author object with a name: DiscordChatExporter and API messages.
+    author = r.get("author")
+    if not (_snowflake(r.get("id")) and isinstance(author, dict) and _snowflake(author.get("id"))
+            and any(k in author for k in ("name", "username"))):
         return False
     envelope = env.row if env is not None else {}
     timestamped = "timestamp" in r and (
@@ -244,9 +273,13 @@ def _discord(ctx: _Ctx, r: dict, env, key) -> bool:
 
 
 def _mattermost(ctx: _Ctx, r: dict) -> bool:
-    if not ("id" in r and "message" in r and any(k in r for k in ("userid", "user_id", "userId"))
-            and any(k in r for k in ("channelid", "channel_id", "channelId", "rootid", "root_id", "rootId",
-                                     "createat", "create_at", "createAt"))):
+    # Post records (database or API dumps): 26-character IDs and post-only fields, so that an
+    # ordinary log line with id/message/user_id/channel_id is not taken for a post.
+    if not ("message" in r and isinstance(r.get("id"), str) and _MM_ID.fullmatch(r["id"])
+            and any(k in r for k in ("userid", "user_id", "userId"))
+            and any(k in r for k in ("channelid", "channel_id", "channelId"))
+            and any(k in r for k in ("rootid", "root_id", "rootId", "props", "type", "updateat", "update_at",
+                                     "updateAt"))):
         return False
     if isinstance(r.get("type"), str) and r["type"].startswith("system_"):
         _measure(ctx.facts, "mattermost", _CHAT)
@@ -472,20 +505,24 @@ def _mail_json(ctx: _Ctx, row: dict) -> bool:
 
 
 def _close(ctx: _Ctx, r: dict) -> bool:
-    if "id" not in r or "date_created" not in r:
+    # Close object IDs carry their type as a prefix: lead_, cont_, acti_.
+    ident = r.get("id")
+    if not isinstance(ident, str) or "date_created" not in r:
         return False
     f = ctx.facts
-    if isinstance(r.get("contacts"), list):
+    if ident.startswith("lead_") and isinstance(r.get("contacts"), list):
         _measure(f, "close", ("lead", "contact"))
         f.unique("close", "lead", _id(r["id"]))
         for contact in _rows(r["contacts"]):
             f.unique("close", "contact", _id(contact.get("id")))
         f.created(r["date_created"])
-    elif _id(r.get("lead_id")) is not None:
-        if str(r["id"]).startswith("cont_"):  # a contact exported on its own
+    elif isinstance(r.get("lead_id"), str) and r["lead_id"].startswith("lead_"):
+        if ident.startswith("cont_"):  # a contact exported on its own
             _measure(f, "close", ("contact",))
-            f.unique("close", "contact", _id(r["id"]))
+            f.unique("close", "contact", ident)
             return True
+        if not (ident.startswith("acti_") or r.get("_type") in _CLOSE_ACTIVITIES):
+            return False
         _measure(f, "close", ("crm_activity",))
         f.record("close", "crm_activity", _id(r["id"]))
         f.created(r["date_created"])
@@ -556,27 +593,35 @@ class _Walker:
         elif event == "start_array":
             self.array(key or "", env, depth)
 
-    def build(self, event, value):
+    def build(self, event, value, left: int):
+        """Build one value within the remaining byte budget of its object.
+
+        Returns (value, left); value is _SKIP when the budget ran out. The rest of an
+        oversized value is walked without keeping it.
+        """
         if event == "start_map":
             root = {}
         elif event == "start_array":
             root = []
         else:
-            return value
-        stack, name, budget = [root], None, _MAX_BUILD
+            left -= _cost(value)
+            return (value if left >= 0 else _SKIP), left
+        left -= _EVENT_COST
+        stack, name = [root], None
         nxt = self.next
         while stack:
             event, value = nxt()
             if event == "map_key":
                 name = value
+                left -= _EVENT_COST + len(value)
                 continue
             if event in ("end_map", "end_array"):
                 stack.pop()
                 continue
-            budget -= 1
-            if budget < 0:
-                # Oversized value: keep walking it, but do not hold it in memory.
-                return self._skip(len(stack) + (event in ("start_map", "start_array")))
+            left -= _cost(value)
+            if left < 0:
+                self._skip(len(stack) + (event in ("start_map", "start_array")))
+                return _SKIP, left
             if event == "start_map":
                 item = {}
             elif event == "start_array":
@@ -590,7 +635,7 @@ class _Walker:
                 parent.append(item)
             if event in ("start_map", "start_array"):
                 stack.append(item)
-        return root
+        return root, left
 
     def _skip(self, depth: int) -> None:
         while depth:
@@ -599,13 +644,16 @@ class _Walker:
                 depth += 1
             elif event in ("end_map", "end_array"):
                 depth -= 1
-        return None
 
     def object(self, parent: _Env | None, key, depth) -> None:
+        """Stream one object: collections and envelopes are walked, other fields are kept
+        within a byte budget. An object over the budget (a dump keyed by IDs, a huge record)
+        is not a readable record: its remaining fields are skipped and it is not recognized."""
         if depth > _MAX_DEPTH:
             raise ValueError("JSON nesting too deep")
         row: dict = {}
         env = _Env(row)
+        left, oversized = _MAX_RECORD_BYTES, False
         while True:
             event, name = self.next()
             if event == "end_map":
@@ -617,10 +665,26 @@ class _Walker:
                 self.array(name, env, depth + 1)
             elif name in _WRAPPERS and event == "start_map":
                 self.object(env, name, depth + 1)
+            elif oversized:
+                if event in ("start_map", "start_array"):
+                    self._skip(1)
+                elif name == "id":  # an envelope ID still scopes the streamed messages
+                    row[name] = value
             else:
-                row[name] = self.build(event, value)
+                left -= _EVENT_COST + len(name)
+                item, left = self.build(event, value, left)
+                if item is _SKIP or left < 0:
+                    oversized = True
+                    # Free what was kept; only the scalar envelope ID matters for streamed collections.
+                    ident = row.get("id")
+                    row.clear()
+                    if type(ident) in (str, int):
+                        row["id"] = ident
+                else:
+                    row[name] = item
         self.close(env)
-        _leaf(self.ctx, row, parent, key)
+        if not oversized:
+            _leaf(self.ctx, row, parent, key)
 
     def array(self, key: str, env: _Env | None, depth) -> None:
         if depth > _MAX_DEPTH:
@@ -630,7 +694,9 @@ class _Walker:
             if event == "end_array":
                 return
             if event == "start_map" and key in _TRELLO and env is not None:
-                _trello(self.ctx, key, self.build(event, value), env)
+                item, _ = self.build(event, value, _MAX_RECORD_BYTES)
+                if item is not _SKIP:
+                    _trello(self.ctx, key, item, env)
             elif event == "start_map":
                 self.object(env, key, depth + 1)
             elif event == "start_array":
@@ -645,7 +711,8 @@ class _Walker:
                     _address(f, "telegram", channel, message, parent, files, True)
                 else:  # no chat ID at all: count the message, its ID is not addressable
                     _unaddressed(f, "telegram", parent, files)
-        if env.discord:
+        if env.discord and _id(row.get("channel")) is not None:
+            _measure(f, "discord", ("channel",))
             f.unique("discord", "channel", _id(row.get("channel")))
         if env.trello:
             f.unique("trello", "project", _id(row.get("id")))
@@ -722,7 +789,9 @@ def handle_json(src: Source, rel: str, facts: Facts) -> bool:
     head = src.head(4096).removeprefix(_BOM).lstrip()
     if head[:1] not in (b"{", b"["):
         return False
-    match = _DAILY.match(rel)
+    # The folder is taken from the full display path: with --path on the export root the
+    # channel folder is the source itself and is not part of rel.
+    match = _DAILY.search(src.path.replace("\\", "/").replace("!/", "/"))
     return _parse_json(src, facts, match[1] if match else None)
 
 

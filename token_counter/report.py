@@ -64,10 +64,6 @@ DEFINITIONS = {
 def _definition(column: str) -> str | None:
     if column in DEFINITIONS:
         return DEFINITIONS[column]
-    from .metadata.schema import DEFINITIONS as METADATA_DEFINITIONS
-
-    if column in METADATA_DEFINITIONS:
-        return METADATA_DEFINITIONS[column]
     if column.endswith("_percent"):
         return f"Percent of language_letters assigned to {column.removesuffix('_percent')} (ISO 639-1). " \
                "Weighted by letters, including unknown in the denominator; not model confidence."
@@ -255,7 +251,8 @@ def _xlsx_font(bold: bool):
     return Font(name="Arial", size=10, bold=bold)
 
 
-def _append_xlsx(ws, values, header: bool = False, total: bool = False, columns=(), wrap: bool = False) -> None:
+def _append_xlsx(ws, values, header: bool = False, total: bool = False, columns=(), wrap: bool = False,
+                 definitions: dict | None = None) -> None:
     from openpyxl.cell import WriteOnlyCell
     from openpyxl.comments import Comment
     from openpyxl.styles import Alignment
@@ -271,8 +268,9 @@ def _append_xlsx(ws, values, header: bool = False, total: bool = False, columns=
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             column = columns[index] if columns else ""
             cell.number_format = '0.00"%"' if column.endswith("_percent") or column == "percent" else "#,##0"
-        if header and _definition(value):
-            cell.comment = Comment(_definition(value), "Token counter")
+        text = (definitions.get(value) if definitions is not None else _definition(value)) if header else None
+        if text:
+            cell.comment = Comment(text, "Token counter")
         cells.append(cell)
     ws.append(cells)
 
@@ -295,14 +293,14 @@ def _metadata_sheets(wb, metadata: dict) -> None:
     ws.column_dimensions["A"].width = 40
     for index in range(2, len(keys) + 1):
         ws.column_dimensions[get_column_letter(index)].width = 18
-    _append_xlsx(ws, keys, header=True)
+    _append_xlsx(ws, keys, header=True, definitions={c["key"]: c["definition"] for c in metadata["columns"]})
     for record in metadata["rows"]:
         _append_xlsx(ws, [record[k] for k in keys], columns=keys)
     ws.auto_filter.ref = f"A1:{get_column_letter(len(keys))}{len(metadata['rows']) + 1}"
     ws = wb.create_sheet("metadata_columns")
     for column, width in zip("ABCDE", (30, 34, 10, 14, 100)):
         ws.column_dimensions[column].width = width
-    _append_xlsx(ws, ["key", "label", "unit", "group", "definition"], header=True)
+    _append_xlsx(ws, ["key", "label", "unit", "group", "definition"], header=True, definitions={})
     for c in metadata["columns"]:
         _append_xlsx(ws, [c["key"], c["label"], c["unit"], c["group"], c["definition"]])
     _append_xlsx(ws, [])

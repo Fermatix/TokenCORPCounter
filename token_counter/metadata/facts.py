@@ -76,7 +76,7 @@ class Facts:
     undated: int = 0  # records whose creation date is missing or invalid
     notes: list[str] = field(default_factory=list)  # export gaps reported by the exporter
     partial: bool = False
-    complete: bool = False  # the exporter explicitly reported no gaps
+    reports: dict = field(default_factory=dict)  # platform -> complete | partial | unchecked (exporter report)
     modes: set[str] = field(default_factory=set)  # exporter modes: quick, full
 
     # --- recording API for handlers ---
@@ -111,6 +111,25 @@ class Facts:
         self.first = iso if self.first is None or iso < self.first else self.first
         self.last = iso if self.last is None or iso > self.last else self.last
 
+    def reported(self, platform: str, status: str) -> None:
+        """Completeness that an exporter's own report states for one platform."""
+        if status not in ("complete", "partial", "unchecked") or not platform:
+            raise ValueError(f"unknown export status {status}")
+        order = ("complete", "unchecked", "partial")  # the worst status of repeated reports wins
+        old = self.reports.get(platform, "complete")
+        self.reports[platform] = max(old, status, key=order.index)
+        if status == "partial":
+            self.partial = True
+
+    def status(self) -> str | None:
+        """partial if any gap; complete only if every recognized platform reported no gaps; else None."""
+        if self.partial:
+            return "partial"
+        if self.reports and all(v == "complete" for v in self.reports.values()) \
+                and self.platforms <= set(self.reports):
+            return "complete"
+        return None
+
     def gap(self, note: str) -> None:
         self.partial = True
         if note not in self.notes and len(self.notes) < 50:
@@ -138,7 +157,8 @@ class Facts:
             if note not in self.notes and len(self.notes) < 50:
                 self.notes.append(note)
         self.partial |= other.partial
-        self.complete |= other.complete
+        for platform, status in other.reports.items():
+            self.reported(platform, status)
         self.modes |= other.modes
 
     def value(self, entity: str, *, single_platform: bool = False) -> int | None:
@@ -153,4 +173,4 @@ class Facts:
         return sum(len(self.distinct.get((p, entity), ())) + self.counts.get((p, entity), 0) for p in platforms)
 
     def empty(self) -> bool:
-        return not (self.platforms or self.dated or self.undated or self.notes or self.complete or self.modes)
+        return not (self.platforms or self.dated or self.undated or self.notes or self.reports or self.modes)

@@ -17,19 +17,18 @@ from .facts import Facts
 
 Handler = Callable[[Source, str, Facts], bool]
 
-# Exporter layouts that keep attachments outside a folder named "attachments".
+# Attachment folders recognized everywhere.
+_ATTACHMENT_FOLDERS = re.compile(r"(?:^|/)(?:attachments?|вложения)(?:/|$)")
+# Exporter layouts that keep attachments elsewhere. They apply only to a source in which that
+# platform was recognized: an ordinary folder named files/ is not an attachment folder.
 # Used only for the metadata split of files and bytes; token sheets keep their own rule.
-_ATTACHMENT_PATHS = [re.compile(p) for p in (
-    r"(?:^|/)attachments?(?:/|$)",
-    r"(?:^|/)вложения(?:/|$)",
-    r"(?:^|/)files/[^/]+/[^/]+$",  # Mattermost files/<fileId>/<name>
-    r"(?:^|/)inventory/emoji/",  # Mattermost custom emoji
-    r"(?:^|/)(?:issues|articles)/[^/]+/files/",  # YouTrack
-    r"(?:^|/)files/[^/]+/(?:png|fills)/",  # Figma renders and image fills
-    r"(?:^|/)files/[^/]+/thumbnail$",  # Figma
-    r"(?:^|/)member/assets/",  # Trello
-    r"(?:^|/)spaces/[^/]+/icon$",  # Confluence
-)]
+_EXPORTER_ATTACHMENTS = {
+    "mattermost": re.compile(r"(?:^|/)files/[^/]+/[^/]+$|(?:^|/)inventory/emoji/"),
+    "youtrack": re.compile(r"(?:^|/)(?:issues|articles)/[^/]+/files/"),
+    "figma": re.compile(r"(?:^|/)files/[^/]+/(?:png|fills)/|(?:^|/)files/[^/]+/thumbnail$"),
+    "trello": re.compile(r"(?:^|/)member/assets/"),
+    "confluence": re.compile(r"(?:^|/)spaces/[^/]+/icon$"),
+}
 # Figma keeps its record files next to binaries in files/<fileKey>/.
 _FIGMA_RECORDS = re.compile(
     r"(?:^|/)files/[^/]+/(?:document|renders|fills|comments|meta|components|component_sets|styles|"
@@ -44,13 +43,15 @@ def inner_path(path: str) -> str:
     return path.split("/", 1)[1] if "/" in path else path
 
 
-def is_attachment(path: str, row_flag: bool) -> bool:
+def is_attachment(path: str, row_flag: bool, platforms: frozenset[str] | set[str] = frozenset()) -> bool:
     if row_flag:
         return True
-    rel = inner_path(path)
+    rel = inner_path(path).lower()
+    if _ATTACHMENT_FOLDERS.search(rel):
+        return True
     if _FIGMA_RECORDS.search(rel):
         return False
-    return any(p.search(rel.lower()) for p in _ATTACHMENT_PATHS)
+    return any(_EXPORTER_ATTACHMENTS[p].search(rel) for p in platforms if p in _EXPORTER_ATTACHMENTS)
 
 
 def _handlers() -> list[Handler]:
