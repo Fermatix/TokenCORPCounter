@@ -6,7 +6,10 @@ import io
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
+
+if TYPE_CHECKING:
+    from .metadata.facts import Facts
 
 
 # Median o200k tokens of transcript speech text per minute of recording: 177 over 20 Fermatix calls
@@ -26,6 +29,7 @@ class Options:
     figma_staging: str = ""
     speech: bool = True  # estimate speech tokens of audio/video from the container duration
     speech_tokens_per_minute: float = SPEECH_TOKENS_PER_MINUTE
+    metadata: bool = True
 
     def __post_init__(self) -> None:
         if self.languages_only:
@@ -108,6 +112,8 @@ class Row:
     media_seconds: float = 0.0
     media_speech_tokens: int = 0
     media_no_duration: bool = False
+    meta: Facts | None = None  # metadata facts of this file, merged per source in the metadata table
+    meta_error: str = ""  # records of this file could not be parsed; kept out of the token sheets
 
     @property
     def clean_tokens(self) -> int:

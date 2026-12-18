@@ -66,11 +66,14 @@ Quote paths that contain spaces or non-ASCII characters. The report format is ta
 | `--exclude GLOB` | skip files and folders matching a glob, repeatable |
 | `--workers N` | number of processes when identifying languages (threads with `--no-languages`), up to 8 by default |
 | `--max-member-mb N` | do not extract archive members larger than N MB, 2048 by default |
+| `--no-metadata` | leave out the metadata table; the rest of the report is unchanged |
+| `--metadata-depth N` | path levels that define a metadata source; 1 (default) matches the `sources` sheet, 2 splits each top-level folder or archive into its subfolders |
+| `--stage original\|anonymized` | processing stage of the input, written to the metadata table |
 | `--top N` | how many of the heaviest files and sources to show in the console |
 
 ## Report
 
-The `.xlsx` report has four sheets (three with `--no-languages`):
+The `.xlsx` report has four sheets (three with `--no-languages`), plus the two metadata sheets described in [Metadata table](#metadata-table):
 
 1. `sources` — totals per source. A source is each folder or file directly inside `--path`; an archive in the root counts as one source with everything inside it.
 2. `files` — every file, including archive members and e-mail attachments. Ordinary file paths show the last directory and filename (`dir/file.txt`). Archive members retain the archive name and complete internal hierarchy (`archive.zip!/project/docs/file.txt`, including nested archives).
@@ -110,6 +113,100 @@ A previously aggregated catalog CSV contains no original file contents. To obtai
 | `language_letters` | alphabetic characters analyzed in clean prose, including text attachments and unknown segments; code, identifiers, placeholders and links excluded |
 | `en_percent`, `ru_percent`, etc. | percentage of `language_letters` assigned to that ISO 639-1 language; columns are added for languages actually found |
 | `unknown_percent` | share of short or ambiguous text; stays in the denominator |
+
+## Metadata table
+
+Every report also gets a metadata table, schema `corp-metadata-report/1`: one row per source (the same sources as the `sources` sheet). When one folder or archive holds several exports in subfolders, `--metadata-depth 2` makes each subfolder a source, also inside archives; files above that level stay with the folder or archive that contains them. Do not use it for a single export: its own subfolders would become separate rows. It describes what an export contains, so that it can be loaded into a catalog or CRM without opening the files again. `--no-metadata` turns it off.
+
+- `.xlsx`: one readable sheet per data type with only the metrics that apply to it, then sheet `metadata` (the full table, one column per metric) and sheet `metadata_columns` (definitions, units, schema, tokenizer, stage and run time). The console prints the same per-type summary.
+- `.json`: a `metadata` section with `schema`, `tool`, `generated_at`, `tokenizer`, `stage`, `columns` and `rows`.
+- `.csv`: the table is written beside the report as `<name>.metadata.csv`. `.md`: a `Metadata` section.
+
+Each source gets a data type. When its records are recognized, the platform decides (`detected_by` = `records`): Messenger, Task tracker, Wiki, Design, Email, CRM or Support. Otherwise the kinds of files decide (`detected_by` = `file types`): Calls & meetings when at least half are audio/video or the source is named like calls, meetings or transcripts (`source name`), Documents when at least half are Word, PDF, presentation, spreadsheet or Markdown files, else Files. The readable sheets select sources by data type (or by a nonzero value of their own metrics) and show:
+
+| Sheet | Data types | Columns |
+|---|---|---|
+| `Datasets` | every source | `data_type`, `detected_by`, `platforms`, `export_status`, `clean_tokens_with_attachments`, `raw_tokens_with_attachments`, `clean_base_tokens`, `raw_base_tokens`, `total_bytes`, `base_files`, `attachment_files`, `base_bytes`, `attachment_bytes`, `start_date`, `end_date`, `languages`, `read_errors`, `metadata_errors` |
+| `Messengers` | Messenger | `platforms`, `chats`, `messages`, `threads`, `replies`, `message_participants`, `message_attachments`, `start_date`, `end_date` |
+| `Task trackers` | Task tracker | `platforms`, `projects`, `tasks`, `task_comments`, `task_assignees`, `task_participants`, `task_attachments`, `start_date`, `end_date` |
+| `Documents & Wikis` | Design, Documents, Wiki | `platforms`, `documents`, `document_files`, `doc_comments`, `doc_participants`, `doc_attachments`, `start_date`, `end_date` |
+| `Email` | Email | `emails`, `email_attachments`, `start_date`, `end_date` |
+| `CRM & Support` | CRM, Support | `platforms`, `conversations`, `crm_leads`, `crm_contacts`, `crm_activities`, `start_date`, `end_date` |
+| `Calls & meetings` | Calls & meetings | `detected_by`, `base_files`, `attachment_files`, `media_files`, `media_seconds`, `media_speech_tokens`, `clean_tokens_with_attachments`, `raw_tokens_with_attachments`, `total_bytes` |
+
+An empty cell means "not measured"; `0` is a measured zero. Record counts come from export formats that are recognized by their structure:
+
+| Kind | Formats |
+|---|---|
+| Messengers | Slack (daily channel files, per-channel JSONL), Telegram (`result.json` and Telegram Desktop HTML `messages*.html`), Discord (API, DiscordChatExporter, per-channel JSONL), Mattermost (DataExporter, bulk JSONL), LinkedIn (`messages.csv` of the data export) |
+| Task trackers | Jira (DataExporter, JSON, XML backup), YouTrack (DataExporter, JSON), Trello (DataExporter, board JSON), Redmine JSON |
+| Documents and wikis | Confluence (DataExporter, XML backup, JSON), Notion (Markdown export: pages only), Figma (DataExporter, comments JSON) |
+| E-mail | `.eml`, `.msg`, `.mbox` (one row per message), mailbox JSON |
+| CRM and support | Close, Intercom |
+
+Rules:
+
+- Records are counted once by their ID, also when an exporter writes the same record into several files (for example all issues and the same issues per project). Records without an ID are counted as they appear.
+- Participants, assignees and authors are distinct IDs of one platform. They are left empty when a source mixes platforms: one person has a different ID in each system. IDs are hashed in memory and never written to the report.
+- The period (`start_date`, `end_date`) uses creation times of recognized records: messages, issues, comments, pages, e-mails. Times with a zone are converted to UTC; times without one are taken as written. Files without records give no period.
+- `export_status` and `export_notes` come from the exporter's own `report.json` (DataExporter). `partial` means an exporter reported gaps; `complete` that every recognized export in the source reported none; empty means no exporter report, or one that does not state completeness (a quick export). Notes are short labels, without IDs, file names or URLs.
+- Main content and attachments: in addition to the token sheets' rule (attachment folders, e-mail attachments, standalone images, media and binaries), the metadata table treats exporter attachment paths as attachments when that exporter was recognized in the source, such as Mattermost `files/<id>/<name>`, YouTrack `issues/<id>/files/` and Figma renders. The token sheets keep their own rule; `clean_tokens_with_attachments` and `raw_tokens_with_attachments` equal the `sources` sheet.
+- `metadata_errors` counts files of a recognized format that could not be parsed; their records are missing from the counts. The console names the first such file.
+
+| Column | Unit | Meaning |
+|---|---|---|
+| `source` | text | A folder or file directly inside --path; an archive in the root is one source. With --metadata-depth N, folders and archives N levels deep. |
+| `platforms` | text | Recognized export formats, comma separated. Empty: only files, no recognized records. |
+| `data_type` | text | Messenger, Task tracker, Wiki, Design, Email, CRM, Support from the recognized platforms; without recognized records, from file types: Documents, Calls & meetings or Files. |
+| `detected_by` | text | records: export format recognized from its records; file types: from the kinds of files; source name: a folder named like calls, meetings or transcripts without recognized records. |
+| `stage` | text | --stage given at run time: original or anonymized. Empty when not given. |
+| `export_status` | text | partial: an exporter reported gaps; complete: every recognized export reported none; empty: no exporter report, or a report that does not state completeness (for example a quick export). |
+| `export_mode` | text | Exporter mode such as quick or full, when reported. |
+| `export_notes` | text | Gaps reported by the exporter, shortened. |
+| `clean_tokens_with_attachments` | tokens | Same as clean_with_attachments on the sources sheet. |
+| `raw_tokens_with_attachments` | tokens | Same as dirty_with_attachments on the sources sheet. |
+| `clean_base_tokens` | tokens | Clean text tokens of main-content files, attachments by the metadata rule and byte-identical copies within the source excluded. |
+| `raw_base_tokens` | tokens | Full text tokens of main-content files, attachments by the metadata rule excluded. |
+| `base_characters` | chars | Characters of the full extracted text of main-content files. |
+| `tokenizer` | text | Tokenizer of all token columns. |
+| `total_bytes` | bytes | Bytes of all file rows; GiB = bytes / 2^30. |
+| `base_files` | count | File rows classified as main content. |
+| `attachment_files` | count | File rows classified as attachments: attachment folders and exporter attachment paths, e-mail attachments, standalone images, media and opaque binaries. |
+| `base_bytes` | bytes | Bytes of main-content files. |
+| `attachment_bytes` | bytes | Bytes of attachment files. |
+| `read_errors` | count | Files whose contents could not be read. |
+| `metadata_errors` | count | Files of a recognized format whose records could not be parsed; their records are missing. |
+| `languages` | text | Language shares of clean letters, at least 1%, for example 'RU 61%, EN 38%'. |
+| `start_date` | date | Earliest creation date of recognized records (messages, issues, comments, pages, e-mails); UTC when the time zone is known, otherwise as written. |
+| `end_date` | date | Latest creation date of recognized records. |
+| `dated_records` | count | Recognized records with a valid creation date; a record repeated in several files counts each time. |
+| `undated_records` | count | Recognized records without a valid creation date. |
+| `chats` | count | Distinct channels or chats with at least one recognized message. |
+| `messages` | count | Distinct messages, replies included. |
+| `threads` | count | Distinct messages that received a reply: thread roots in Slack and Mattermost, replied-to messages in Telegram and Discord (a reply chain is not followed to its root). |
+| `replies` | count | Messages that answer a thread root or another message. |
+| `message_participants` | count | Distinct message author IDs; empty when more than one chat platform is present. |
+| `message_attachments` | count | File references in messages, not the number of downloaded files. |
+| `projects` | count | Distinct projects or boards with at least one task. |
+| `tasks` | count | Distinct issues or cards. |
+| `task_comments` | count | Distinct comments on issues or cards. |
+| `task_assignees` | count | Distinct assignee IDs; empty when more than one tracker is present. |
+| `task_participants` | count | Distinct reporter, assignee and comment author IDs; empty when more than one tracker is present. |
+| `task_attachments` | count | Attachment records of issues or cards. |
+| `documents` | count | Distinct wiki pages, blog posts and design files; plain document files are not records. |
+| `document_files` | count | Files of document types: Word, PDF, presentations, spreadsheets, Markdown; measured for every source. |
+| `doc_comments` | count | Distinct comments on pages or design files. |
+| `doc_participants` | count | Distinct page, comment and version author IDs; empty when more than one platform is present. |
+| `doc_attachments` | count | Attachment records of pages. |
+| `emails` | count | Distinct e-mail messages (by Message-ID when present). |
+| `email_attachments` | count | Non-inline attachments of e-mail messages. |
+| `conversations` | count | Distinct support conversations or tickets. |
+| `crm_leads` | count | Distinct CRM leads. |
+| `crm_contacts` | count | Distinct CRM contacts. |
+| `crm_activities` | count | Distinct CRM activities linked to leads. |
+| `media_files` | count | Audio and video file rows, not calls. |
+| `media_seconds` | seconds | Duration of audio and video from container headers, estimated from size when missing. |
+| `media_speech_tokens` | tokens | Estimated speech tokens of audio and video (media_speech_tokens of the sources sheet); not included in the other token columns. |
 
 ## Language percentages
 

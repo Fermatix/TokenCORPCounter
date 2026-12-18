@@ -65,6 +65,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="local Figma inference device (default: auto)")
     p.add_argument("--figma-max-screens", type=int, default=12,
                    help="maximum visually analyzed screens per Figma export (default: 12; coverage is reported)")
+    p.add_argument("--no-metadata", dest="metadata", action="store_false", default=True,
+                   help="leave out the metadata table (records, people, periods per source)")
+    p.add_argument("--metadata-depth", type=int, default=1, metavar="N",
+                   help="path levels that define a metadata source (default 1: same as the sources sheet; "
+                   "2 splits each top-level folder or archive into its subfolders)")
+    p.add_argument("--stage", choices=["original", "anonymized"],
+                   help="processing stage of the input, written to the metadata table")
     p.add_argument("--top", type=int, default=25, help="how many of the heaviest files and sources to show in the console")
     args = p.parse_args(argv)
     if args.languages_only and args.base64:
@@ -73,6 +80,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         p.error("--figma cannot be combined with --languages-only")
     if not args.figma and (args.figma_model or args.figma_device != "auto" or args.figma_max_screens != 12):
         p.error("Figma options require --figma")
+    if args.metadata_depth < 1:
+        p.error("--metadata-depth must be positive")
+    if not args.metadata and args.metadata_depth != 1:
+        p.error("--metadata-depth requires the metadata table")
     if args.figma_max_screens < 1:
         p.error("--figma-max-screens must be positive")
     return args
@@ -157,7 +168,8 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
                    max_member_bytes=args.max_member_mb << 20,
                    languages=args.languages, languages_only=args.languages_only,
                    figma=args.figma, figma_staging=staging,
-                   speech=args.speech, speech_tokens_per_minute=args.speech_tokens_per_minute)
+                   speech=args.speech, speech_tokens_per_minute=args.speech_tokens_per_minute,
+                   metadata=args.metadata)
     skip = {out.resolve()} if out else set()
     if args.figma:
         from .figma_model import cache_root, default_model_path
@@ -165,6 +177,8 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
         skip.update({cache_root().resolve(), (args.figma_model or default_model_path()).expanduser().resolve()})
         if out and out.suffix.lower() not in {".json", ".md", ".xlsx"}:
             skip.add(out.with_name(out.stem + ".figma.csv").resolve())
+    if args.metadata and out and out.suffix.lower() not in {".json", ".md", ".xlsx"}:
+        skip.add(out.with_name(out.stem + ".metadata.csv").resolve())
     files = list(iter_files(root, args.exclude, skip))
     if not files:
         print("No files found.", file=sys.stderr)
@@ -172,6 +186,7 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
 
     started = time.monotonic()
     results: list[list[Row]] = [[] for _ in files]
+    facts: dict = {}  # metadata merged per source as files finish, so only one copy stays in memory
     show_progress = sys.stderr.isatty()
     workers = min(max(1, args.workers), len(files))
     use_processes = args.languages and workers > 1 and len(files) > 1
@@ -182,6 +197,10 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
         for done, fut in enumerate(as_completed(futures), 1):
             i = futures[fut]
             results[i] = fut.result()
+            if args.metadata:
+                from .metadata.table import collect_facts
+
+                collect_facts(results[i], args.metadata_depth, facts)
             if show_progress:
                 print(f"\r\033[K[{done}/{len(files)}] {files[i][1][-80:]}", end="", file=sys.stderr, flush=True)
     if show_progress:
@@ -203,9 +222,26 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
                   f"{report['volume']}\n{report['complexity']}\nКоличество людей: {people}\n"
                   f"{report['visual_assessment']}")
     print_summary(rows, top=args.top, with_languages=args.languages, languages_only=args.languages_only)
+    metadata = None
+    if args.metadata:
+        from .metadata.table import build_rows, payload
+
+        table = build_rows(rows, stage=args.stage, languages_only=args.languages_only, depth=args.metadata_depth,
+                           facts=facts)
+        metadata = payload(table, stage=args.stage, languages_only=args.languages_only)
+        recognized = sum(1 for record in table if record["platforms"])
+        print(f"Metadata: {len(table)} sources, {recognized} with recognized records")
+        from .metadata.schema import print_views
+
+        print_views(table, metadata["columns"], top=args.top)
+        failed = [row for row in rows if row.meta_error]
+        if failed:
+            print(f"Metadata not parsed in {len(failed)} files (their records are missing from the table), "
+                  f"for example: {failed[0].path[-80:]}: {failed[0].meta_error}")
     print(f"Files: {len(files)}, report rows: {len(rows)}, time: {time.monotonic() - started:.1f} s")
     if out is not None:
         write_report(rows, out, with_base64=args.base64, with_languages=args.languages,
-                     languages_only=args.languages_only, with_files=args.files, figma=figma_reports)
+                     languages_only=args.languages_only, with_files=args.files, figma=figma_reports,
+                     metadata=metadata)
         print(f"Report: {out}")
     return 0
