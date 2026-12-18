@@ -241,6 +241,14 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
             text += "\n## Figma\n\n" + _md_table(FIGMA_HEADERS, [
                 [r.get(c) if r.get(c) is not None else "неизвестно" for c in FIGMA_COLUMNS] for r in figma]) + "\n"
         if metadata is not None:
+            from .metadata.schema import view_rows
+
+            labels = {c["key"]: c["label"] for c in metadata["columns"]}
+            for name, keys in metadata["views"].items():
+                rows = view_rows(name, metadata["rows"])
+                if rows:
+                    text += f"\n## {name}\n\n" + _md_table([labels[k] for k in keys],
+                                                         [[r[k] for k in keys] for r in rows]) + "\n"
             keys = [c["key"] for c in metadata["columns"]]
             text += f"\n## Metadata ({metadata['schema']})\n\n" + _md_table(
                 keys, [[r[k] for k in keys] for r in metadata["rows"]]) + "\n"
@@ -312,9 +320,35 @@ def _summary_sheet(ws, by: str, summary: list[dict], total: dict, summary_column
     _append_xlsx(ws, [total[c] for c in header], total=True, columns=header)
 
 
+def _metadata_views(wb, metadata: dict) -> None:
+    """One readable sheet per data type: only the sources of that type and the metrics that apply."""
+    from openpyxl.utils import get_column_letter
+
+    from .metadata.schema import view_rows
+
+    columns = {c["key"]: c for c in metadata["columns"]}
+    for name in metadata["views"]:
+        rows = view_rows(name, metadata["rows"])
+        if not rows:
+            continue
+        keys = metadata["views"][name]
+        ws = wb.create_sheet(name)
+        ws.freeze_panes = "B2"
+        ws.column_dimensions["A"].width = 40
+        for index in range(2, len(keys) + 1):
+            ws.column_dimensions[get_column_letter(index)].width = 20
+        labels = [columns[k]["label"] for k in keys]
+        _append_xlsx(ws, labels, header=True,
+                     definitions={columns[k]["label"]: columns[k]["definition"] for k in keys})
+        for record in rows:
+            _append_xlsx(ws, [record[k] for k in keys], columns=keys)
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(keys))}{len(rows) + 1}"
+
+
 def _metadata_sheets(wb, metadata: dict) -> None:
     from openpyxl.utils import get_column_letter
 
+    _metadata_views(wb, metadata)
     keys = [c["key"] for c in metadata["columns"]]
     ws = wb.create_sheet("metadata")
     ws.freeze_panes = "B2"

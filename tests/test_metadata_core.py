@@ -90,6 +90,53 @@ class TableTest(unittest.TestCase):
         self.assertIsNone(drive["export_status"])
 
 
+class TypeAndViewTest(unittest.TestCase):
+    def test_type_from_records_or_file_types(self):
+        from token_counter.metadata.schema import view_rows
+
+        chat = Facts()
+        chat.unique("slack", "message", "C/1")
+        rows = build_rows([
+            Row("Chat/day.json", "json", "json", "text", 10, meta=chat),
+            Row("Chat/voice.ogg", "media", "ogg", "media", 10, is_attachment=True),
+            Row("Drive/a.docx", "document", "docx", "docx", 10), Row("Drive/b.pdf", "pdf", "pdf", "pdf", 10),
+            Row("Drive/c.json", "json", "json", "text", 10),
+            Row("Calls/a.mp3", "media", "mp3", "media", 10, is_attachment=True),
+            Row("Misc/a.bin", "binary", "bin", "binary", 10, is_attachment=True),
+        ])
+        by = {r["source"]: r for r in rows}
+        self.assertEqual((by["Chat/"]["data_type"], by["Chat/"]["detected_by"]), ("Messenger", "records"))
+        self.assertEqual((by["Drive/"]["data_type"], by["Drive/"]["detected_by"], by["Drive/"]["document_files"]),
+                         ("Documents", "file types", 2))
+        self.assertEqual(by["Calls/"]["data_type"], "Calls & meetings")
+        self.assertEqual(by["Misc/"]["data_type"], "Files")
+        self.assertEqual([r["source"] for r in view_rows("Messengers", rows)], ["Chat/"])
+        self.assertEqual([r["source"] for r in view_rows("Documents & Wikis", rows)], ["Drive/"])
+        # Media inside a chat export also shows up among audio and video.
+        self.assertEqual([r["source"] for r in view_rows("Audio & video", rows)], ["Calls/", "Chat/"])
+        self.assertEqual(set(view_rows("Messengers", rows)[0]), {"source", "platforms", "chats", "messages",
+                         "threads", "replies", "message_participants", "message_attachments", "start_date",
+                         "end_date"})
+
+    def test_view_sheets_in_xlsx(self):
+        from openpyxl import load_workbook
+
+        tmp = Path(tempfile.mkdtemp())
+        (tmp / "in" / "Chat" / "general").mkdir(parents=True)
+        (tmp / "in" / "Chat" / "general" / "2024-01-02.json").write_text(json.dumps([
+            {"type": "message", "user": "U1", "text": "hi", "ts": "1704164645.000100"}]), encoding="utf-8")
+        (tmp / "in" / "Drive").mkdir()
+        (tmp / "in" / "Drive" / "a.md").write_text("# Notes\n\ntext\n", encoding="utf-8")
+        out = tmp / "r.xlsx"
+        self.assertEqual(cli.main(["--path", str(tmp / "in"), "--out", str(out), "--no-languages"]), 0)
+        book = load_workbook(out, read_only=True)
+        self.assertEqual(book.sheetnames, ["sources", "files", "categories", "Datasets", "Messengers",
+                                           "Documents & Wikis", "metadata", "metadata_columns"])
+        header, row = list(book["Messengers"].iter_rows(values_only=True))
+        self.assertEqual(header[:4], ("Source", "Platforms", "Chats or channels", "Messages"))
+        self.assertEqual(row[:4], ("Chat/", "slack", 1, 1))
+
+
 class DuplicateTest(unittest.TestCase):
     def test_clean_tokens_match_the_sources_sheet(self):
         from token_counter.report import summarize

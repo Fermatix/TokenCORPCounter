@@ -231,6 +231,9 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
         metadata = payload(table, stage=args.stage, languages_only=args.languages_only)
         recognized = sum(1 for record in table if record["platforms"])
         print(f"Metadata: {len(table)} sources, {recognized} with recognized records")
+        from .metadata.schema import print_views
+
+        print_views(table, metadata["columns"], top=args.top)
         failed = [row for row in rows if row.meta_error]
         if failed:
             print(f"Metadata not parsed in {len(failed)} files (their records are missing from the table), "

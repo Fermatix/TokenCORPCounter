@@ -24,7 +24,10 @@ COLUMNS: list[tuple[str, str, str, str, str]] = [
     ("platforms", "Platforms", "text", "identity",
      "Recognized export formats, comma separated. Empty: only files, no recognized records."),
     ("data_type", "Data type", "text", "identity",
-     "Data type implied by the recognized platforms. Empty when no records were recognized."),
+     "Messenger, Task tracker, Wiki, Design, Email, CRM, Support from the recognized platforms; without "
+     "recognized records, from file types: Documents, Calls & meetings or Files."),
+    ("detected_by", "Detected by", "text", "identity",
+     "records: export format recognized from its records; file types: only the kinds of files are known."),
     ("stage", "Stage", "text", "identity",
      "--stage given at run time: original or anonymized. Empty when not given."),
     ("export_status", "Export status", "text", "identity",
@@ -85,6 +88,8 @@ COLUMNS: list[tuple[str, str, str, str, str]] = [
      "Attachment records of issues or cards."),
     ("documents", "Documents", "count", "documents",
      "Distinct wiki pages, blog posts and design files; plain document files are not records."),
+    ("document_files", "Document files", "count", "documents",
+     "Files of document types: Word, PDF, presentations, spreadsheets, Markdown; measured for every source."),
     ("doc_comments", "Document comments", "count", "documents", "Distinct comments on pages or design files."),
     ("doc_participants", "Document participants", "count", "documents",
      "Distinct page, comment and version author IDs; empty when more than one platform is present."),
@@ -104,6 +109,61 @@ COLUMNS: list[tuple[str, str, str, str, str]] = [
      "not included in the other token columns."),
 ]
 KEYS = [c[0] for c in COLUMNS]
+
+# Report categories that count as document files.
+DOCUMENT_CATEGORIES = {"document", "pdf", "presentation", "table", "markdown"}
+
+# Readable views of the table, one sheet each: data types shown there and their columns.
+# A source appears in every view of its data types, or where it has a nonzero value of the view's own
+# metrics (identity, period and volume columns do not count).
+_PERIOD = ["start_date", "end_date"]
+VIEWS: dict[str, tuple[set[str] | None, list[str]]] = {
+    "Datasets": (None, ["source", "data_type", "detected_by", "platforms", "export_status",
+                        "clean_tokens_with_attachments", "raw_tokens_with_attachments", "clean_base_tokens",
+                        "raw_base_tokens", "total_bytes", "base_files", "attachment_files", "base_bytes",
+                        "attachment_bytes", *_PERIOD, "languages", "read_errors", "metadata_errors"]),
+    "Messengers": ({"Messenger"}, ["source", "platforms", "chats", "messages", "threads", "replies",
+                                   "message_participants", "message_attachments", *_PERIOD]),
+    "Task trackers": ({"Task tracker"}, ["source", "platforms", "projects", "tasks", "task_comments",
+                                         "task_assignees", "task_participants", "task_attachments", *_PERIOD]),
+    "Documents & Wikis": ({"Wiki", "Design", "Documents"}, ["source", "platforms", "documents", "document_files",
+                                                             "doc_comments", "doc_participants", "doc_attachments",
+                                                             *_PERIOD]),
+    "Email": ({"Email"}, ["source", "emails", "email_attachments", *_PERIOD]),
+    "CRM & Support": ({"CRM", "Support"}, ["source", "platforms", "conversations", "crm_leads", "crm_contacts",
+                                            "crm_activities", *_PERIOD]),
+    "Audio & video": ({"Calls & meetings"}, ["source", "data_type", "media_files", "media_seconds", "media_speech_tokens"]),
+}
+_GENERAL = {"source", "platforms", "data_type", "detected_by", "export_status", *_PERIOD, "document_files"}
+
+
+def print_views(rows: list[dict], columns: list[dict], top: int = 25) -> None:
+    """Console summary: the metrics of each data type for its sources."""
+    labels = {c["key"]: c["label"] for c in columns}
+    for name in VIEWS:
+        if name == "Datasets":
+            continue
+        picked = view_rows(name, rows)
+        if not picked:
+            continue
+        print(f"\n{name}:")
+        for r in picked[:top]:
+            values = ", ".join(f"{labels[k]} {r[k]:,}" if isinstance(r[k], int) else f"{labels[k]} {r[k]}"
+                               for k in VIEWS[name][1][1:] if r[k] not in (None, ""))
+            print(f"  {r['source'][-60:]}: {values or 'no measured values'}")
+
+
+def view_rows(name: str, rows: list[dict]) -> list[dict]:
+    types, columns = VIEWS[name]
+    if types is None:
+        return [{k: r[k] for k in columns} for r in rows]
+    own = [k for k in columns if k not in _GENERAL]
+    picked = []
+    for r in rows:
+        kinds = {t.strip() for t in (r.get("data_type") or "").split(",")}
+        if kinds & types or any(r.get(k) for k in own):
+            picked.append({k: r[k] for k in columns})
+    return picked
 DEFINITIONS = {c[0]: c[4] for c in COLUMNS}
 
 # Table column -> (entity, people). People are distinct IDs and are never added across platforms.

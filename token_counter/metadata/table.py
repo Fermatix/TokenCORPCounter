@@ -10,7 +10,7 @@ from ..core import Row
 from ..tokens import ENCODING_NAME
 from .extract import is_attachment
 from .facts import Facts
-from .schema import DATA_TYPES, ENTITY_COLUMNS, KEYS, SCHEMA, COLUMNS
+from .schema import DATA_TYPES, DOCUMENT_CATEGORIES, ENTITY_COLUMNS, KEYS, SCHEMA, COLUMNS, VIEWS
 
 
 def _languages(counts: Counter) -> str | None:
@@ -81,6 +81,7 @@ def build_rows(rows: list[Row], *, stage: str | None = None, languages_only: boo
             totals["read_errors"] += row.error
             totals["metadata_errors"] += bool(row.meta_error)
             totals["media_files"] += row.category == "media"
+            totals["document_files"] += row.category in DOCUMENT_CATEGORIES
             totals["media_seconds"] += row.media_seconds
             totals["media_speech_tokens"] += row.media_speech_tokens
             duplicate = bool(row.duplicate_of)
@@ -94,7 +95,7 @@ def build_rows(rows: list[Row], *, stage: str | None = None, languages_only: boo
                 has_languages = True
                 languages.update(row.language_counts)
         for key in ("total_bytes", "base_files", "attachment_files", "base_bytes", "attachment_bytes",
-                    "read_errors", "metadata_errors", "media_files", "base_characters"):
+                    "read_errors", "metadata_errors", "media_files", "document_files", "base_characters"):
             record[key] = totals[key]
         record["media_seconds"] = round(totals["media_seconds"], 1)
         if not languages_only:
@@ -109,6 +110,18 @@ def build_rows(rows: list[Row], *, stage: str | None = None, languages_only: boo
         platforms = sorted(found.platforms)
         record["platforms"] = ", ".join(platforms) or None
         types = list(dict.fromkeys(DATA_TYPES[p] for p in platforms if p in DATA_TYPES))
+        files = totals["base_files"] + totals["attachment_files"]
+        if types:
+            record["detected_by"] = "records"
+        elif files:
+            # No recognized records: the kinds of files decide.
+            record["detected_by"] = "file types"
+            if totals["media_files"] * 2 >= files:
+                types = ["Calls & meetings"]
+            elif totals["document_files"] * 2 >= files:
+                types = ["Documents"]
+            else:
+                types = ["Files"]
         record["data_type"] = ", ".join(types) or None
         record["export_status"] = found.status()
         record["export_mode"] = ", ".join(sorted(found.modes)) or None
@@ -134,4 +147,6 @@ def payload(table: list[dict], *, stage: str | None, languages_only: bool) -> di
         "columns": [{"key": k, "label": label, "unit": unit, "group": group, "definition": text}
                     for k, label, unit, group, text in COLUMNS],
         "rows": table,
+        # Readable views by data type: sheet name -> columns (rows are selected by data type).
+        "views": {name: columns for name, (_, columns) in VIEWS.items()},
     }

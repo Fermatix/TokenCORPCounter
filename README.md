@@ -118,9 +118,21 @@ A previously aggregated catalog CSV contains no original file contents. To obtai
 
 Every report also gets a metadata table, schema `corp-metadata-report/1`: one row per source (the same sources as the `sources` sheet). When one folder or archive holds several exports in subfolders, `--metadata-depth 2` makes each subfolder a source, also inside archives; files above that level stay with the folder or archive that contains them. Do not use it for a single export: its own subfolders would become separate rows. It describes what an export contains, so that it can be loaded into a catalog or CRM without opening the files again. `--no-metadata` turns it off.
 
-- `.xlsx`: sheet `metadata` (the table) and sheet `metadata_columns` (definitions, units, schema, tokenizer, stage and run time).
+- `.xlsx`: one readable sheet per data type with only the metrics that apply to it, then sheet `metadata` (the full table, one column per metric) and sheet `metadata_columns` (definitions, units, schema, tokenizer, stage and run time). The console prints the same per-type summary.
 - `.json`: a `metadata` section with `schema`, `tool`, `generated_at`, `tokenizer`, `stage`, `columns` and `rows`.
 - `.csv`: the table is written beside the report as `<name>.metadata.csv`. `.md`: a `Metadata` section.
+
+Each source gets a data type. When its records are recognized, the platform decides (`detected_by` = `records`): Messenger, Task tracker, Wiki, Design, Email, CRM or Support. Otherwise the kinds of files decide (`detected_by` = `file types`): Calls & meetings when at least half are audio/video, Documents when at least half are Word, PDF, presentation, spreadsheet or Markdown files, else Files. The readable sheets select sources by data type (or by a nonzero value of their own metrics) and show:
+
+| Sheet | Data types | Columns |
+|---|---|---|
+| `Datasets` | every source | `data_type`, `detected_by`, `platforms`, `export_status`, `clean_tokens_with_attachments`, `raw_tokens_with_attachments`, `clean_base_tokens`, `raw_base_tokens`, `total_bytes`, `base_files`, `attachment_files`, `base_bytes`, `attachment_bytes`, `start_date`, `end_date`, `languages`, `read_errors`, `metadata_errors` |
+| `Messengers` | Messenger | `platforms`, `chats`, `messages`, `threads`, `replies`, `message_participants`, `message_attachments`, `start_date`, `end_date` |
+| `Task trackers` | Task tracker | `platforms`, `projects`, `tasks`, `task_comments`, `task_assignees`, `task_participants`, `task_attachments`, `start_date`, `end_date` |
+| `Documents & Wikis` | Design, Documents, Wiki | `platforms`, `documents`, `document_files`, `doc_comments`, `doc_participants`, `doc_attachments`, `start_date`, `end_date` |
+| `Email` | Email | `emails`, `email_attachments`, `start_date`, `end_date` |
+| `CRM & Support` | CRM, Support | `platforms`, `conversations`, `crm_leads`, `crm_contacts`, `crm_activities`, `start_date`, `end_date` |
+| `Audio & video` | Calls & meetings | `data_type`, `media_files`, `media_seconds`, `media_speech_tokens` |
 
 An empty cell means "not measured"; `0` is a measured zero. Record counts come from export formats that are recognized by their structure:
 
@@ -145,7 +157,8 @@ Rules:
 |---|---|---|
 | `source` | text | A folder or file directly inside --path; an archive in the root is one source. With --metadata-depth N, folders and archives N levels deep. |
 | `platforms` | text | Recognized export formats, comma separated. Empty: only files, no recognized records. |
-| `data_type` | text | Data type implied by the recognized platforms. Empty when no records were recognized. |
+| `data_type` | text | Messenger, Task tracker, Wiki, Design, Email, CRM, Support from the recognized platforms; without recognized records, from file types: Documents, Calls & meetings or Files. |
+| `detected_by` | text | records: export format recognized from its records; file types: only the kinds of files are known. |
 | `stage` | text | --stage given at run time: original or anonymized. Empty when not given. |
 | `export_status` | text | partial: an exporter reported gaps; complete: every recognized export reported none; empty: no exporter report, or a report that does not state completeness (for example a quick export). |
 | `export_mode` | text | Exporter mode such as quick or full, when reported. |
@@ -181,6 +194,7 @@ Rules:
 | `task_participants` | count | Distinct reporter, assignee and comment author IDs; empty when more than one tracker is present. |
 | `task_attachments` | count | Attachment records of issues or cards. |
 | `documents` | count | Distinct wiki pages, blog posts and design files; plain document files are not records. |
+| `document_files` | count | Files of document types: Word, PDF, presentations, spreadsheets, Markdown; measured for every source. |
 | `doc_comments` | count | Distinct comments on pages or design files. |
 | `doc_participants` | count | Distinct page, comment and version author IDs; empty when more than one platform is present. |
 | `doc_attachments` | count | Attachment records of pages. |
