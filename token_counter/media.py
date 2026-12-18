@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import hashlib
 import io
+import sys
 from typing import BinaryIO
 
 from .core import Options, Row, Source
@@ -81,7 +82,7 @@ def count_text_file(src: Source, row: Row, opts: Options) -> None:
             counter.feed(decoder.decode(chunk))
     counter.feed(decoder.decode(b"", final=True))
     counter.close()
-    row.method = f"whole file as text ({enc})"
+    row.method = sys.intern(f"whole file as text ({enc})")  # one shared string for all text rows
     row.chars, row.text_tokens = counter.chars, counter.tokens
     row.checksum = checksum.hexdigest()
     row.clean_chars, row.clean_text_tokens = counter.chars, counter.tokens

@@ -114,6 +114,17 @@ def _metadata(src: Source, kind: str, row: Row) -> None:
 
 
 def scan(src: Source, opts: Options) -> list[Row]:
+    if not getattr(opts, "languages", False):
+        return _scan(src, opts)
+    from .languages import batched
+
+    # One language batch spans all rows of a file, archive or mailbox: short e-mails and
+    # messages are detected together on all cores instead of one tiny batch per row.
+    with batched():
+        return _scan(src, opts)
+
+
+def _scan(src: Source, opts: Options) -> list[Row]:
     capture_note = ""
     signature = b""
     try:

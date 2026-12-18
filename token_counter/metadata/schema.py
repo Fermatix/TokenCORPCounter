@@ -35,7 +35,9 @@ COLUMNS: list[tuple[str, str, str, str, str]] = [
      "partial: an exporter reported gaps; complete: every recognized export reported none; "
      "empty: no exporter report, or a report that does not state completeness (for example a quick export)."),
     ("export_mode", "Export mode", "text", "identity", "Exporter mode such as quick or full, when reported."),
-    ("export_notes", "Export gaps", "text", "identity", "Gaps reported by the exporter, shortened."),
+    ("export_notes", "Export gaps", "text", "identity",
+     "Unique gaps reported by the exporter, kept in full. XLSX cells exceeding the format's length limit "
+     "refer to the full metadata JSON beside the report."),
     ("clean_tokens_with_attachments", "Clean tokens incl. attachments", "tokens", "volume",
      "Same as clean_with_attachments on the sources sheet."),
     ("raw_tokens_with_attachments", "Raw tokens incl. attachments", "tokens", "volume",

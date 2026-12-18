@@ -53,8 +53,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="do not read audio/video durations or count speech tokens")
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                    help="skip files and folders matching a glob, repeatable: --exclude '*.log'")
-    p.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 4),
-                   help="number of processes for language analysis, threads with --no-languages")
+    p.add_argument("--workers", type=int, default=os.cpu_count() or 4,
+                   help="number of parallel processes (default: all CPU cores)")
     p.add_argument("--max-member-mb", type=int, default=2048,
                    help="do not extract archive members larger than N MB (zip bomb guard)")
     p.add_argument("--no-files", dest="files", action="store_false", default=True,
@@ -113,14 +113,39 @@ def iter_files(root: Path, patterns: list[str], skip: set[Path]):
             yield file, rel
 
 
-def _scan_file(file: Path, rel: str, opts: Options) -> list[Row]:
+def _size(file: Path) -> int:
+    try:
+        return file.stat().st_size
+    except OSError:
+        return 0
+
+
+def _scan_file(file: Path, rel: str, opts: Options, metadata_depth: int = 1) -> list[Row]:
     try:
         src = Source.from_file(file, rel)
     except OSError as e:
         return [Row(rel, "error", file.suffix.lstrip(".").lower(), "error", 0, counted=False,
                     error=True, clean_counted=False,
                     notes=[f"unreadable: {e}"])]
-    return scan(src, opts)
+    rows = scan(src, opts)
+    if opts.metadata:
+        _merge_file_facts(rows, metadata_depth)
+    return rows
+
+
+def _merge_file_facts(rows: list[Row], depth: int) -> None:
+    """One merged facts object per source on its first row instead of one per e-mail or message.
+
+    Facts and unique notes are kept in full, in the same order as merging row by row.
+    """
+    from .metadata.table import collect_facts, source_at
+
+    holders: dict[str, Row] = {}
+    for row in rows:
+        if row.meta is not None:
+            holders.setdefault(source_at(row.path, depth), row)
+    for source, facts in collect_facts(rows, depth).items():
+        holders[source].meta = facts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -179,6 +204,8 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
             skip.add(out.with_name(out.stem + ".figma.csv").resolve())
     if args.metadata and out and out.suffix.lower() not in {".json", ".md", ".xlsx"}:
         skip.add(out.with_name(out.stem + ".metadata.csv").resolve())
+    if args.metadata and out and out.suffix.lower() == ".xlsx":
+        skip.add(out.with_name(out.stem + ".metadata.json").resolve())
     files = list(iter_files(root, args.exclude, skip))
     if not files:
         print("No files found.", file=sys.stderr)
@@ -189,18 +216,25 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
     facts: dict = {}  # metadata merged per source as files finish, so only one copy stays in memory
     show_progress = sys.stderr.isatty()
     workers = min(max(1, args.workers), len(files))
-    use_processes = args.languages and workers > 1 and len(files) > 1
+    use_processes = workers > 1 and len(files) > 1
     executor = ProcessPoolExecutor if use_processes else ThreadPoolExecutor
     executor_options = {"mp_context": get_context("spawn")} if use_processes else {}
+    # The largest files start first, so a big archive found last does not run alone at the end.
+    order = sorted(range(len(files)), key=lambda i: -_size(files[i][0]))
+    finished = [False] * len(files)
+    merged = 0  # metadata is merged in file order, so the result does not depend on timing
     with executor(max_workers=workers, **executor_options) as pool:
-        futures = {pool.submit(_scan_file, f, rel, opts): i for i, (f, rel) in enumerate(files)}
+        futures = {pool.submit(_scan_file, *files[i], opts, args.metadata_depth): i for i in order}
         for done, fut in enumerate(as_completed(futures), 1):
             i = futures[fut]
             results[i] = fut.result()
+            finished[i] = True
             if args.metadata:
                 from .metadata.table import collect_facts
 
-                collect_facts(results[i], args.metadata_depth, facts)
+                while merged < len(files) and finished[merged]:
+                    collect_facts(results[merged], args.metadata_depth, facts)
+                    merged += 1
             if show_progress:
                 print(f"\r\033[K[{done}/{len(files)}] {files[i][1][-80:]}", end="", file=sys.stderr, flush=True)
     if show_progress:

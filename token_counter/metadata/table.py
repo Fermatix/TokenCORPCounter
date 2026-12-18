@@ -50,7 +50,11 @@ def collect_facts(rows: list[Row], depth: int = 1, into: dict[str, Facts] | None
     into = {} if into is None else into
     for row in rows:
         if row.meta is not None:
-            into.setdefault(source_at(row.path, depth), Facts()).merge(row.meta)
+            source = source_at(row.path, depth)
+            found = into.get(source)
+            if found is None:
+                found = into[source] = Facts()
+            found.merge(row.meta)
             row.meta = None
     return into
 
@@ -129,7 +133,7 @@ def build_rows(rows: list[Row], *, stage: str | None = None, languages_only: boo
         record["data_type"] = ", ".join(types) or None
         record["export_status"] = found.status()
         record["export_mode"] = ", ".join(sorted(found.modes)) or None
-        record["export_notes"] = "; ".join(found.notes)[:1000] or None
+        record["export_notes"] = "; ".join(found.notes) or None
         record["start_date"], record["end_date"] = found.first, found.last
         if found.dated or found.undated:
             record["dated_records"], record["undated_records"] = found.dated, found.undated

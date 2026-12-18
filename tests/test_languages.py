@@ -7,6 +7,7 @@ import socket
 import tempfile
 import unittest
 import zipfile
+from collections import OrderedDict
 from email.message import EmailMessage
 from pathlib import Path
 from unittest import mock
@@ -178,6 +179,91 @@ class LanguageDetectionTest(unittest.TestCase):
         [doc] = scan_text("document.docx", document.getvalue(), languages_only=True)
         self.assertEqual(sheet.language_counts, {"ru": 68, "unknown": 11})  # Column header: description.
         self.assertEqual(doc.language_counts, {"ru": 68})
+
+
+class FastPathEquivalenceTest(unittest.TestCase):
+    """Speed-ups must give exactly the results of the straightforward implementations."""
+
+    ALPHABET = ("abcXYZ éßñ АБВгдё 中文字 かな 한글 \U00017000\U00017001 0129 _-./+ \t\n\x00\x01\x1b\x7f "
+                " 😀 ़ ٢")
+
+    @staticmethod
+    def reference_script_runs(text):
+        start, previous = 0, ""
+        for index, character in enumerate(text):
+            if not character.isalpha():
+                continue
+            script = languages._script(character)
+            if previous and script != previous:
+                yield previous, text[start:index]
+                start = index
+            previous = script
+        if previous:
+            yield previous, text[start:]
+
+    def random_texts(self, count=3000):
+        import random
+
+        generator = random.Random(5)
+        for _ in range(count):
+            yield "".join(generator.choice(self.ALPHABET) for _ in range(generator.randint(0, 40)))
+
+    def test_script_runs_match_character_scan(self):
+        for text in self.random_texts():
+            self.assertEqual(list(languages._script_runs(text)), list(self.reference_script_runs(text)), repr(text))
+
+    def test_control_ratio_matches_character_scan(self):
+        from token_counter.detect import _control_ratio
+
+        for text in self.random_texts():
+            bad = sum(1 for ch in text if ord(ch) < 32 and ch not in "\t\n\r\f\v\b\x1b")
+            self.assertEqual(_control_ratio(text), bad / len(text) if text else 0.0, repr(text))
+
+    def test_batched_and_cached_detection_equal_one_by_one_detection(self):
+        texts = [RUSSIAN, ENGLISH, RUSSIAN.rstrip(".") + " " + ENGLISH, "Short", ENGLISH + " " + "x" * 30,
+                 "Bonjour, cette phrase est écrite en français pour vérifier la langue du document.", RUSSIAN]
+
+        def one_by_one(text):
+            counter = languages.LanguageCounter()
+            counter.feed(text)
+            return counter.close()
+
+        expected = [one_by_one(text) for text in texts]
+        for size in (1, 3, 1000):
+            with self.subTest(batch=size), mock.patch.object(languages, "BATCH_FRAGMENTS", size), \
+                 mock.patch.object(languages._local, "cache", {}):
+                with languages.batched():
+                    counters = [languages.LanguageCounter() for _ in texts]
+                    results = []
+                    for counter, text in zip(counters, texts):
+                        counter.feed(text)
+                        results.append(counter.close())
+                self.assertEqual([list(r.items()) for r in results], [list(e.items()) for e in expected])
+        codes = languages._detect(texts)
+        self.assertEqual(codes, [languages._decision(languages.detector().compute_language_confidence_values(t))
+                                 for t in texts])
+
+    def test_near_threshold_scores_are_recomputed_one_by_one(self):
+        fake = mock.Mock()
+        fake.compute_language_confidence_values_in_parallel.return_value = [[mock.Mock(value=0.5 + 1e-12)]] * 2
+        fake.compute_language_confidence_values.return_value = []
+        with mock.patch.object(languages._local, "cache", {}), mock.patch.object(languages, "detector", lambda: fake):
+            self.assertEqual(languages._detect(["first text", "second text"]), ["unknown", "unknown"])
+        self.assertEqual(fake.compute_language_confidence_values.call_count, 2)
+
+    def test_cache_eviction_keeps_batch_results_and_reuses_repeated_text(self):
+        fake = mock.Mock()
+        fake.compute_language_confidence_values.return_value = []
+        fake.compute_language_confidence_values_in_parallel.side_effect = lambda texts: [[] for _ in texts]
+        with mock.patch.object(languages._local, "cache", OrderedDict()), \
+             mock.patch.object(languages, "CACHE_FRAGMENTS", 2), \
+             mock.patch.object(languages, "detector", lambda: fake):
+            self.assertEqual(languages._detect(["a", "b", "c", "a"]), ["unknown"] * 4)
+            self.assertEqual(len(languages._cache()), 2)
+            self.assertEqual(languages._detect(["b", "c", "b"]), ["unknown"] * 3)
+            self.assertEqual(fake.compute_language_confidence_values_in_parallel.call_count, 1)
+            self.assertEqual(languages._detect(["a"]), ["unknown"])
+            fake.compute_language_confidence_values.assert_called_once_with("a")
 
 
 class LanguageReportTest(unittest.TestCase):

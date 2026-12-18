@@ -64,7 +64,7 @@ Quote paths that contain spaces or non-ASCII characters. The report format is ta
 | `--speech-tokens-per-minute N` | speech tokens per minute of audio/video, 180 by default (see Audio and video) |
 | `--no-speech` | do not read audio/video durations; media rows stay at zero as before |
 | `--exclude GLOB` | skip files and folders matching a glob, repeatable |
-| `--workers N` | number of processes when identifying languages (threads with `--no-languages`), up to 8 by default |
+| `--workers N` | number of parallel processes, all CPU cores by default |
 | `--max-member-mb N` | do not extract archive members larger than N MB, 2048 by default |
 | `--no-metadata` | leave out the metadata table; the rest of the report is unchanged |
 | `--metadata-depth N` | path levels that define a metadata source; 1 (default) matches the `sources` sheet, 2 splits each top-level folder or archive into its subfolders |

@@ -86,7 +86,7 @@ class Source:
             return f.read(n)
 
 
-@dataclass
+@dataclass(slots=True)
 class Row:
     path: str
     category: str

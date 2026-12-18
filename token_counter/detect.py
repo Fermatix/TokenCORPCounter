@@ -149,10 +149,14 @@ def _ole_kind(src: Source) -> str:
     return by_ext.get(src.ext, "binary")
 
 
+# Control characters that do not occur in text; translate() drops them so they can be counted in C.
+_CONTROL = dict.fromkeys(code for code in range(32) if chr(code) not in "\t\n\r\f\v\b\x1b")
+
+
 def _control_ratio(text: str) -> float:
     if not text:
         return 0.0
-    bad = sum(1 for ch in text if ord(ch) < 32 and ch not in "\t\n\r\f\v\b\x1b")
+    bad = len(text) - len(text.translate(_CONTROL))
     return bad / len(text)
 
 

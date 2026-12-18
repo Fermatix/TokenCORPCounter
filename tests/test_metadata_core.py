@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import tempfile
@@ -13,10 +14,25 @@ from token_counter.core import Row
 from token_counter.metadata.extract import inner_path, is_attachment
 from token_counter.metadata.facts import Facts, to_day
 from token_counter.metadata.schema import KEYS, SCHEMA
-from token_counter.metadata.table import build_rows
+from token_counter.metadata.table import build_rows, payload
+from token_counter.report import write_report
 
 
 class FactsTest(unittest.TestCase):
+    def test_all_unique_gaps_survive_recording_and_merging(self):
+        # A shared prefix also catches accidental deduplication after shortening a note.
+        notes = ["Export gap " + "x" * 220 + f" {index}" for index in range(90)]
+        a, b = Facts(), Facts()
+        for note in notes[:60]:
+            a.gap(note)
+            a.gap(note)
+        for note in notes[30:]:
+            b.gap(note)
+        a.merge(b)
+        a.merge(b)
+        self.assertEqual(a.notes, notes)
+        self.assertTrue(a.partial)
+
     def test_dates(self):
         self.assertEqual(str(to_day("2024-01-02T03:04:05.000+0000")), "2024-01-02")
         self.assertEqual(str(to_day("2024-01-01T23:30:00-02:00")), "2024-01-02")
@@ -153,6 +169,22 @@ class DuplicateTest(unittest.TestCase):
 
 
 class DepthTest(unittest.TestCase):
+    def test_worker_fact_merging_matches_individual_rows_at_each_depth(self):
+        rows = []
+        for index in range(90):
+            facts = Facts()
+            facts.unique("slack", "message", index % 20)
+            facts.created(f"2024-01-{index % 28 + 1:02}")
+            facts.gap(f"Export gap {index}: " + "x" * 220)
+            rows.append(Row(f"Box/{index % 2}/file{index}.json", "json", "json", "text", 10, meta=facts))
+        for depth in (1, 2, 3):
+            with self.subTest(depth=depth):
+                expected = build_rows(copy.deepcopy(rows), depth=depth)
+                actual = copy.deepcopy(rows)
+                for start in range(0, len(actual), 15):
+                    cli._merge_file_facts(actual[start:start + 15], depth)
+                self.assertEqual(build_rows(actual, depth=depth), expected)
+
     def test_source_at(self):
         from token_counter.metadata.table import source_at
 
@@ -222,6 +254,68 @@ class OutputTest(unittest.TestCase):
             self.assertEqual(cli.main(["--path", str(self.data), "--out", str(out), "--no-languages"]), 0)
         with out.with_name("r.metadata.csv").open(encoding="utf-8-sig") as f:
             self.assertEqual([r["source"] for r in csv.DictReader(f)], ["notes/"])
+
+    def test_long_export_gaps_are_preserved_in_all_formats(self):
+        from openpyxl import load_workbook
+
+        facts = Facts()
+        notes = [f"Gap {index}: " + "x" * 450 for index in range(90)]
+        for note in notes:
+            facts.gap(note)
+        rows = [Row("src/data.txt", "text", "txt", "text", 10, meta=facts)]
+        metadata = payload(build_rows(rows), stage=None, languages_only=False)
+        expected = "; ".join(notes)
+        self.assertEqual(metadata["rows"][0]["export_notes"], expected)
+        for suffix in (".json", ".csv", ".md", ".xlsx"):
+            with self.subTest(suffix=suffix):
+                out = self.tmp / ("full" + suffix)
+                write_report(rows, out, False, with_languages=False, metadata=metadata)
+                if suffix == ".json":
+                    actual = json.loads(out.read_text())["metadata"]["rows"][0]["export_notes"]
+                elif suffix == ".csv":
+                    with out.with_name("full.metadata.csv").open(encoding="utf-8-sig") as stream:
+                        actual = next(csv.DictReader(stream))["export_notes"]
+                elif suffix == ".md":
+                    self.assertIn(expected, out.read_text())
+                    continue
+                else:
+                    full = out.with_name("full.metadata.json")
+                    actual = json.loads(full.read_text())["rows"][0]["export_notes"]
+                    book = load_workbook(out, read_only=True)
+                    self.addCleanup(book.close)
+                    header, record = list(book["metadata"].iter_rows(values_only=True))
+                    cell = record[header.index("export_notes")]
+                    self.assertEqual(len(cell), 32767)
+                    self.assertTrue(cell.endswith(f"[Full export gaps: {full.name}]"))
+                self.assertEqual(actual, expected)
+                self.assertEqual(metadata["rows"][0]["export_notes"], expected)
+
+    def test_xlsx_keeps_normal_gaps_in_one_cell_without_a_companion(self):
+        from openpyxl import load_workbook
+
+        facts = Facts()
+        for index in range(60):
+            facts.gap(f"Gap {index}: " + "x" * 25)
+        rows = [Row("src/data.txt", "text", "txt", "text", 10, meta=facts)]
+        metadata = payload(build_rows(rows), stage=None, languages_only=False)
+        out = self.tmp / "gaps.xlsx"
+        write_report(rows, out, False, with_languages=False, metadata=metadata)
+        book = load_workbook(out, read_only=True)
+        self.addCleanup(book.close)
+        header, record = list(book["metadata"].iter_rows(values_only=True))
+        self.assertEqual(record[header.index("export_notes")], metadata["rows"][0]["export_notes"])
+        self.assertFalse(out.with_name("gaps.metadata.json").exists())
+
+    def test_xlsx_metadata_companion_inside_input_is_not_counted(self):
+        out = self.data / "r.xlsx"
+        out.with_name("r.metadata.json").write_text(json.dumps({"rows": [{"export_notes": "x" * 40000}]}))
+        self.assertEqual(cli.main(["--path", str(self.data), "--out", str(out), "--no-languages"]), 0)
+        from openpyxl import load_workbook
+
+        book = load_workbook(out, read_only=True)
+        self.addCleanup(book.close)
+        records = list(book["metadata"].iter_rows(values_only=True))
+        self.assertEqual([r[0] for r in records[1:]], ["notes/"])
 
     def test_process_pool_carries_facts(self):
         (self.data / "mail.eml").write_text(

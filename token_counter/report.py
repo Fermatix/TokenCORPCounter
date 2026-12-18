@@ -205,7 +205,7 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
     if with_languages is None:
         with_languages = any(row.language_counts is not None for row in rows)
     language_columns = languages.columns(rows) if with_languages else []
-    records = [_file_record(r, language_columns) for r in rows]
+    records = [_file_record(r, language_columns) for r in rows] if with_files else []
     sources = summarize(rows, "source", with_languages)
     categories = summarize(rows, "category", with_languages)
     columns = _columns(with_base64, language_columns, languages_only)
@@ -222,7 +222,11 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
                    "total": {c: sources[1][c] for c in summary_columns},
                    "sources": [{c: s[c] for c in ["source", *summary_columns]} for s in sources[0]],
                    "categories": [{c: s[c] for c in ["category", *summary_columns]} for s in categories[0]],
-                   "files": [{c: r[c] for c in columns} for r in records] if with_files else []}
+                   "files": []}
+        if with_files:
+            for index, record in enumerate(records):
+                records[index] = {c: record[c] for c in columns}
+            payload["files"] = records
         if with_languages:
             payload.update(languages=language_table, language_method=language_method)
             for row, record in zip(rows, payload["files"]):
@@ -231,7 +235,9 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
             payload["figma"] = figma
         if metadata is not None:
             payload["metadata"] = metadata
-        out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        # Streamed: the same bytes as json.dumps without holding the whole document as one string.
+        with out.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
     elif suffix == ".md":
         text = _markdown(records if with_files else [], sources, categories, columns, summary_columns,
                          language_table, language_method, definitions, languages_only)
@@ -255,7 +261,7 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
         out.write_text(text, encoding="utf-8")
     elif suffix == ".xlsx":
         _write_xlsx(records if with_files else [], sources, categories, columns, summary_columns, out,
-                    language_table, language_method, figma, metadata)
+                    language_table, language_method, figma, _xlsx_metadata(metadata, out))
     else:
         # A CSV holds one table, so it gets the files; utf-8-sig so Excel opens non-ASCII paths correctly
         with out.open("w", newline="", encoding="utf-8-sig") as f:
@@ -278,6 +284,24 @@ def write_report(rows: list[Row], out: Path, with_base64: bool, *,
                 writer = csv.DictWriter(f, fieldnames=[c["key"] for c in metadata["columns"]])
                 writer.writeheader()
                 writer.writerows(metadata["rows"])
+
+
+def _xlsx_metadata(metadata: dict | None, out: Path) -> dict | None:
+    """Preserve full metadata beside XLSX if export gaps exceed its cell length limit."""
+    cell_limit = 32767
+    if metadata is None or not any(len(r.get("export_notes") or "") > cell_limit for r in metadata["rows"]):
+        return metadata
+    full = out.with_name(out.stem + ".metadata.json")
+    with full.open("w", encoding="utf-8") as stream:
+        json.dump(metadata, stream, ensure_ascii=False, indent=2)
+    marker = f"\n[Full export gaps: {full.name}]"
+    records = []
+    for record in metadata["rows"]:
+        notes = record.get("export_notes") or ""
+        if len(notes) > cell_limit:
+            record = {**record, "export_notes": notes[:cell_limit - len(marker)] + marker}
+        records.append(record)
+    return {**metadata, "rows": records}
 
 
 @lru_cache(maxsize=2)

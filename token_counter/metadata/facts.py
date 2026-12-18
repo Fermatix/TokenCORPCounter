@@ -63,7 +63,7 @@ def _key(platform: str, entity: str, value) -> int:
     return int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), "big")
 
 
-@dataclass
+@dataclass(slots=True)
 class Facts:
     """What one file contributes. Distinct values are kept as 64-bit hashes, never as text."""
 
@@ -78,6 +78,7 @@ class Facts:
     partial: bool = False
     reports: dict = field(default_factory=dict)  # platform -> complete | partial | unchecked (exporter report)
     modes: set[str] = field(default_factory=set)  # exporter modes: quick, full
+    _notes_seen: set[str] | None = field(default=None, init=False, repr=False, compare=False)
 
     # --- recording API for handlers ---
 
@@ -132,8 +133,16 @@ class Facts:
 
     def gap(self, note: str) -> None:
         self.partial = True
-        if note not in self.notes and len(self.notes) < 50:
-            self.notes.append(note[:200])
+        self._add_note(note)
+
+    def _add_note(self, note: str) -> None:
+        # Allocate the index only for files with gaps. Without a note limit, repeated
+        # linear searches would make merging large incomplete exports quadratic.
+        if self._notes_seen is None:
+            self._notes_seen = set(self.notes)
+        if note not in self._notes_seen:
+            self._notes_seen.add(note)
+            self.notes.append(note)
 
     def _check(self, platform: str, entity: str) -> None:
         if entity not in ENTITIES or not platform:
@@ -154,8 +163,7 @@ class Facts:
         self.dated += other.dated
         self.undated += other.undated
         for note in other.notes:
-            if note not in self.notes and len(self.notes) < 50:
-                self.notes.append(note)
+            self._add_note(note)
         self.partial |= other.partial
         for platform, status in other.reports.items():
             self.reported(platform, status)
