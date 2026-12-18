@@ -151,6 +151,7 @@ class LegacyChats(unittest.TestCase):
         got = run({"li/messages.csv": header + "\n".join(rows) + "\n",
                    "li/guide_messages.csv": header + rows[0] + "\n",
                    "li/Skills.csv": "Name\nPython\n"})["li"]
+        self.assertEqual((got["threads"], got["replies"]), (None, None))
         self.assertEqual(pick(got, "platforms", "data_type", "chats", "messages", "message_participants",
                               "start_date", "end_date"),
                          {"platforms": "linkedin", "data_type": "Messenger", "chats": 2, "messages": 3,

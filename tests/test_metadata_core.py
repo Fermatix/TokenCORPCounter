@@ -115,7 +115,7 @@ class TypeAndViewTest(unittest.TestCase):
         self.assertEqual([r["source"] for r in view_rows("Messengers", rows)], ["Chat/"])
         self.assertEqual([r["source"] for r in view_rows("Documents & Wikis", rows)], ["Drive/"])
         # Media inside a chat export also shows up among audio and video.
-        self.assertEqual([r["source"] for r in view_rows("Audio & video", rows)], ["Calls/", "Chat/", "calls/"])
+        self.assertEqual([r["source"] for r in view_rows("Calls & meetings", rows)], ["Calls/", "Chat/", "calls/"])
         self.assertEqual(set(view_rows("Messengers", rows)[0]), {"source", "platforms", "chats", "messages",
                          "threads", "replies", "message_participants", "message_attachments", "start_date",
                          "end_date"})

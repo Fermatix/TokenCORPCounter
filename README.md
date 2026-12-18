@@ -132,7 +132,7 @@ Each source gets a data type. When its records are recognized, the platform deci
 | `Documents & Wikis` | Design, Documents, Wiki | `platforms`, `documents`, `document_files`, `doc_comments`, `doc_participants`, `doc_attachments`, `start_date`, `end_date` |
 | `Email` | Email | `emails`, `email_attachments`, `start_date`, `end_date` |
 | `CRM & Support` | CRM, Support | `platforms`, `conversations`, `crm_leads`, `crm_contacts`, `crm_activities`, `start_date`, `end_date` |
-| `Audio & video` | Calls & meetings | `data_type`, `media_files`, `media_seconds`, `media_speech_tokens` |
+| `Calls & meetings` | Calls & meetings | `detected_by`, `base_files`, `attachment_files`, `media_files`, `media_seconds`, `media_speech_tokens`, `clean_tokens_with_attachments`, `raw_tokens_with_attachments`, `total_bytes` |
 
 An empty cell means "not measured"; `0` is a measured zero. Record counts come from export formats that are recognized by their structure:
 

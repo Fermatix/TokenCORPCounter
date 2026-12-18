@@ -1142,7 +1142,8 @@ def handle_linkedin_csv(src: Source, rel: str, facts: Facts) -> bool:
         reader = csv.DictReader(stream)
         if not reader.fieldnames or not _LINKEDIN <= {name.strip() for name in reader.fieldnames}:
             return False
-        _measure(facts, "linkedin", ("message", "reply", "message_author", "message_file", "channel", "thread"))
+        # LinkedIn messages have no replies, threads or file references: those stay "not measured".
+        _measure(facts, "linkedin", ("message", "message_author", "channel"))
         for row in reader:
             conversation = (row.get("CONVERSATION ID") or "").strip()
             date = (row.get("DATE") or "").strip()

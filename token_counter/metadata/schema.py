@@ -133,9 +133,13 @@ VIEWS: dict[str, tuple[set[str] | None, list[str]]] = {
     "Email": ({"Email"}, ["source", "emails", "email_attachments", *_PERIOD]),
     "CRM & Support": ({"CRM", "Support"}, ["source", "platforms", "conversations", "crm_leads", "crm_contacts",
                                             "crm_activities", *_PERIOD]),
-    "Audio & video": ({"Calls & meetings"}, ["source", "data_type", "media_files", "media_seconds", "media_speech_tokens"]),
+    "Calls & meetings": ({"Calls & meetings"}, ["source", "detected_by", "base_files", "attachment_files", "media_files",
+                                                "media_seconds", "media_speech_tokens", "clean_tokens_with_attachments",
+                                                "raw_tokens_with_attachments", "total_bytes"]),
 }
-_GENERAL = {"source", "platforms", "data_type", "detected_by", "export_status", *_PERIOD, "document_files"}
+_GENERAL = {"source", "platforms", "data_type", "detected_by", "export_status", *_PERIOD, "document_files",
+            "base_files", "attachment_files", "clean_tokens_with_attachments", "raw_tokens_with_attachments",
+            "total_bytes"}
 
 
 def print_views(rows: list[dict], columns: list[dict], top: int = 25) -> None:
