@@ -8,6 +8,7 @@ import re
 from . import containers as c
 from .core import Options, Row, Source
 from .detect import category, detect
+from .duration import media_duration
 from .docs import count_ole_strings, count_pdf, count_xls, count_xlsx, count_zip_document
 from .media import count_binary, count_image, count_text_file
 from .tokens import count_base64
@@ -20,9 +21,27 @@ def _empty(src: Source, row: Row, opts: Options) -> None:
     row.method = "empty file"
 
 
+# Median bitrates of files with a readable duration in a Seva mail export (Gmail Vault object 020)
+_VIDEO_BYTES_PER_SEC = 650_000
+_AUDIO_BYTES_PER_SEC = 16_000
+_AUDIO_FORMATS = {"mp3", "m4a", "wav", "ogg", "opus", "oga", "flac", "aac", "wma", "amr", "aiff", "aif"}
+
+
 def _media(src: Source, row: Row, opts: Options) -> None:
     count_binary(src, row, opts)
-    row.notes.append("audio/video: no text, needs transcription")
+    if not opts.speech or opts.languages_only:
+        row.notes.append("audio/video: no text, needs transcription")
+        return
+    seconds, how = media_duration(src)
+    if seconds is None:
+        # No duration in the header: estimate it from the size at a typical bitrate
+        row.media_no_duration = True
+        audio = row.fmt in _AUDIO_FORMATS
+        seconds = row.size / (_AUDIO_BYTES_PER_SEC if audio else _VIDEO_BYTES_PER_SEC)
+        how = "estimated from size"
+    row.media_seconds = round(seconds, 1)
+    row.media_speech_tokens = round(seconds / 60 * opts.speech_tokens_per_minute)
+    row.method = f"speech tokens from duration ({how})"
 
 
 HANDLERS = {
@@ -69,6 +88,7 @@ def _fallback(src: Source, row: Row, opts: Options, error: Exception) -> Row:
     row.chars, row.text_tokens, row.images, row.image_tokens = 0, 0, 0, 0
     row.notes.append(f"not parsed: {_describe(error)}")
     row.clean_text_tokens = row.clean_chars = 0
+    row.media_seconds, row.media_speech_tokens = 0.0, 0
     row.language_counts = {} if opts.languages else None
     row.language_excluded_letters = 0
     row.clean_counted = False

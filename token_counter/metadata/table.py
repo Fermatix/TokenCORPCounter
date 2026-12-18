@@ -54,7 +54,10 @@ def collect_facts(rows: list[Row], depth: int = 1, into: dict[str, Facts] | None
 
 def build_rows(rows: list[Row], *, stage: str | None = None, languages_only: bool = False,
                depth: int = 1, facts: dict[str, Facts] | None = None) -> list[dict]:
+    from ..report import mark_duplicates
+
     facts = collect_facts(rows, depth, facts)
+    mark_duplicates(rows)  # clean counts exclude byte-identical copies, as on the sources sheet
     groups: dict[str, list[Row]] = defaultdict(list)
     for row in rows:
         groups[source_at(row.path, depth)].append(row)
@@ -78,10 +81,13 @@ def build_rows(rows: list[Row], *, stage: str | None = None, languages_only: boo
             totals["read_errors"] += row.error
             totals["metadata_errors"] += bool(row.meta_error)
             totals["media_files"] += row.category == "media"
-            totals["clean_tokens_with_attachments"] += row.clean_with_attachments
+            totals["media_seconds"] += row.media_seconds
+            totals["media_speech_tokens"] += row.media_speech_tokens
+            duplicate = bool(row.duplicate_of)
+            totals["clean_tokens_with_attachments"] += 0 if duplicate else row.clean_with_attachments
             totals["raw_tokens_with_attachments"] += row.dirty_with_attachments
             if not attachment:
-                totals["clean_base_tokens"] += row.clean_text_tokens
+                totals["clean_base_tokens"] += 0 if duplicate else row.clean_text_tokens
                 totals["raw_base_tokens"] += row.text_tokens
                 totals["base_characters"] += row.chars
             if row.language_counts is not None:
@@ -90,6 +96,9 @@ def build_rows(rows: list[Row], *, stage: str | None = None, languages_only: boo
         for key in ("total_bytes", "base_files", "attachment_files", "base_bytes", "attachment_bytes",
                     "read_errors", "metadata_errors", "media_files", "base_characters"):
             record[key] = totals[key]
+        record["media_seconds"] = round(totals["media_seconds"], 1)
+        if not languages_only:
+            record["media_speech_tokens"] = totals["media_speech_tokens"]
         if not languages_only:
             for key in ("clean_tokens_with_attachments", "raw_tokens_with_attachments",
                         "clean_base_tokens", "raw_base_tokens"):

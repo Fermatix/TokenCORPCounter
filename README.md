@@ -6,7 +6,7 @@ make count path="/path/to/files"
 make languages path="/path/to/files"
 ```
 
-Run `make setup` once with internet access: it creates `.venv`, installs the dependencies (Python 3.10+), and caches the tokenizer vocabulary. Language models ship inside the Lingua package. File analysis then runs locally without network access. Normal counting never installs packages or downloads models/vocabularies; a missing tokenizer cache produces an error asking you to run `make setup`. Optional `--figma` prepares its missing tools and model automatically before local inference, as described below.
+Run `make setup` once with internet access: it creates `.venv`, installs the dependencies (Python 3.10+), and caches the tokenizer vocabulary in `~/.cache/tiktoken` (or `TIKTOKEN_CACHE_DIR` if set; not the temp folder, which the OS purges). Language models ship inside the Lingua package. File analysis then runs locally without network access. Normal counting never installs packages or downloads models/vocabularies; a missing tokenizer cache produces an error asking you to run `make setup`. Optional `--figma` prepares its missing tools and model automatically before local inference, as described below.
 
 ## Figma analysis (optional)
 
@@ -61,6 +61,8 @@ Quote paths that contain spaces or non-ASCII characters. The report format is ta
 | `--base64` | add a `base64_tokens` column for the encoded bytes of each reported file; not included in the clean or full totals |
 | `--no-languages` | disable language identification, which is enabled by default |
 | `--languages-only` | identify languages without counting tokens or loading the tokenizer vocabulary; incompatible with `--base64` |
+| `--speech-tokens-per-minute N` | speech tokens per minute of audio/video, 180 by default (see Audio and video) |
+| `--no-speech` | do not read audio/video durations; media rows stay at zero as before |
 | `--exclude GLOB` | skip files and folders matching a glob, repeatable |
 | `--workers N` | number of processes when identifying languages (threads with `--no-languages`), up to 8 by default |
 | `--max-member-mb N` | do not extract archive members larger than N MB, 2048 by default |
@@ -90,16 +92,20 @@ A previously aggregated catalog CSV contains no original file contents. To obtai
 
 | Column | Meaning |
 |---|---|
-| `clean_tokens` | main content without export service fields or markup; excludes attachments |
+| `clean_tokens` | main content without export service fields or markup; excludes attachments and byte-identical copies |
 | `dirty_tokens` | full main text, including service fields and markup; excludes attachments |
-| `clean_attachment_text_tokens` | clean text extracted from attachment files |
+| `clean_attachment_text_tokens` | clean text extracted from attachment files, without byte-identical copies |
 | `attachment_text_tokens` | full text extracted from attachment files |
 | `image_tokens` | estimated vision tokens of standalone and embedded images |
 | `attachment_tokens` | `attachment_text_tokens + image_tokens` |
-| `clean_with_attachments` | `clean_tokens + clean_attachment_text_tokens + image_tokens` |
+| `clean_with_attachments` | `clean_tokens + clean_attachment_text_tokens + image_tokens` without byte-identical copies within each source, content type and main/attachment role; `dirty_*` keep the copies |
 | `dirty_with_attachments` | `dirty_tokens + attachment_tokens`, including duplicates |
-| `unique_clean_with_attachments` | clean total after excluding byte-identical copies within each source, content type and main/attachment role |
+| `unique_clean_with_attachments` | same as `clean_with_attachments`, kept for compatibility |
 | `duplicate_tokens` | full tokens of those copies, already included in the full total; do not add again |
+| `media_seconds` | audio/video duration read from the container header |
+| `media_speech_tokens` | `media_seconds / 60 × --speech-tokens-per-minute` |
+| `clean_with_attachments_speech`, `dirty_with_attachments_speech`, `unique_clean_with_attachments_speech` | the matching `*_with_attachments` total plus `media_speech_tokens`; clean totals skip byte-identical copies |
+| `media_files`, `media_no_duration` | audio/video files, and those whose duration could not be read (summary sheets) |
 | `duplicate_of` | path of the first identical file; available on the `files` sheet |
 | `errors` | files whose contents could not be read |
 | `clean_errors` | files with a full count but a failed clean-content extraction |
@@ -146,7 +152,7 @@ Rules:
 | `export_notes` | text | Gaps reported by the exporter, shortened. |
 | `clean_tokens_with_attachments` | tokens | Same as clean_with_attachments on the sources sheet. |
 | `raw_tokens_with_attachments` | tokens | Same as dirty_with_attachments on the sources sheet. |
-| `clean_base_tokens` | tokens | Clean text tokens of main-content files, attachments by the metadata rule excluded. |
+| `clean_base_tokens` | tokens | Clean text tokens of main-content files, attachments by the metadata rule and byte-identical copies within the source excluded. |
 | `raw_base_tokens` | tokens | Full text tokens of main-content files, attachments by the metadata rule excluded. |
 | `base_characters` | chars | Characters of the full extracted text of main-content files. |
 | `tokenizer` | text | Tokenizer of all token columns. |
@@ -185,6 +191,8 @@ Rules:
 | `crm_contacts` | count | Distinct CRM contacts. |
 | `crm_activities` | count | Distinct CRM activities linked to leads. |
 | `media_files` | count | Audio and video file rows, not calls. |
+| `media_seconds` | seconds | Duration of audio and video from container headers, estimated from size when missing. |
+| `media_speech_tokens` | tokens | Estimated speech tokens of audio and video (media_speech_tokens of the sources sheet); not included in the other token columns. |
 
 ## Language percentages
 
@@ -201,6 +209,12 @@ Sentences and lines are processed in fragments of up to 1,000 characters, splitt
 The dimensions and detail determine the estimate: a screenshot, diagram and photograph of the same size have the same token count. File size and compression do not change it. This estimate is specific to GPT-4o, not a universal formula for every vision model. For example, 512 × 512 in high detail is 255 tokens; 1024 × 1024 is 765.
 
 Standalone and embedded images contribute to the existing `image_tokens` column and attachment totals once. No OCR is performed. Animated and multipage image files contribute only their first frame. For PDF documents, the counter uses embedded image objects, counting each object once, rather than rendering pages as vision inputs. Remote images are never fetched.
+
+## Audio and video
+
+Audio and video files (standalone, archive members, e-mail attachments) get their duration from the container header without decoding: MP4/MOV/M4A/3GP (including `moov` at the end of the file), MP3, Ogg/Opus, FLAC, WAV, AIFF, WMV/ASF via `mutagen`; Matroska/WebM and AVI by a built-in header reader; anything else via `ffprobe` when it is installed and the file is on disk. Members larger than 256 MB are spilled to a temporary file first, so `ffprobe` also applies to them. A file whose duration cannot be read gets zero and a `duration unknown` note; its size is never used instead.
+
+`media_speech_tokens` is duration × the per-minute rate. The default of 180 is the median `o200k_base` count of transcript speech text per minute of recording over 20 Fermatix call recordings (interquartile range 164–207; with timestamps and speaker labels the transcripts give 244 per minute). The existing columns, including `not_counted`, keep their old meaning, so earlier reports remain comparable; use the `*_speech` totals for text + attachments + speech.
 
 ## Base64
 

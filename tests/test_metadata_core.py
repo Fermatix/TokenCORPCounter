@@ -90,6 +90,19 @@ class TableTest(unittest.TestCase):
         self.assertIsNone(drive["export_status"])
 
 
+class DuplicateTest(unittest.TestCase):
+    def test_clean_tokens_match_the_sources_sheet(self):
+        from token_counter.report import summarize
+
+        a = Row("Box/a.txt", "text", "txt", "text", 5, text_tokens=4, clean_text_tokens=3, checksum="x")
+        b = Row("Box/b.txt", "text", "txt", "text", 5, text_tokens=4, clean_text_tokens=3, checksum="x")
+        (row,) = build_rows([a, b])
+        total = summarize([a, b], "source")[1]
+        self.assertEqual((row["clean_tokens_with_attachments"], row["raw_tokens_with_attachments"]),
+                         (total["clean_with_attachments"], total["dirty_with_attachments"]))
+        self.assertEqual((row["clean_base_tokens"], row["raw_base_tokens"]), (3, 8))
+
+
 class DepthTest(unittest.TestCase):
     def test_source_at(self):
         from token_counter.metadata.table import source_at

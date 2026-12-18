@@ -15,7 +15,7 @@ from pathlib import Path
 
 from . import languages, tokens
 from .containers import is_junk
-from .core import Options, Row, Source
+from .core import SPEECH_TOKENS_PER_MINUTE, Options, Row, Source
 from .report import print_summary, write_report
 from .scanner import scan
 
@@ -31,7 +31,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="token_counter",
         description="Counts o200k_base tokens (GPT-4o / GPT-4.1 / o-series) for every file in a folder: "
         "text, JSON/JSONL, spreadsheets, documents, PDF, images, archives and e-mail. "
-        "Audio, video and other binaries are listed in the report with zero tokens.",
+        "Audio and video get speech tokens from their duration in separate columns; other binaries are listed with zero tokens.",
     )
     p.add_argument("--path", required=True, type=_input_path, help="folder (walked recursively) or a single file")
     p.add_argument("--out", type=Path, help="report file: .xlsx, .csv, .json or .md; a folder uses the default report name")
@@ -45,6 +45,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--base64", action="store_true",
                    help="add a base64_tokens column for each reported file's locally encoded raw bytes; "
                    "not included in the clean or full totals")
+    p.add_argument("--speech-tokens-per-minute", type=float, default=SPEECH_TOKENS_PER_MINUTE, metavar="N",
+                   help="speech tokens per minute of audio/video duration read from the container header "
+                   f"(default: {SPEECH_TOKENS_PER_MINUTE:g}, calibrated on call transcripts); "
+                   "reported in separate media_* and *_speech columns")
+    p.add_argument("--no-speech", dest="speech", action="store_false", default=True,
+                   help="do not read audio/video durations or count speech tokens")
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                    help="skip files and folders matching a glob, repeatable: --exclude '*.log'")
     p.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 4),
@@ -161,7 +167,9 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
     opts = Options(image_detail=args.image_detail, base64=args.base64,
                    max_member_bytes=args.max_member_mb << 20,
                    languages=args.languages, languages_only=args.languages_only,
-                   figma=args.figma, figma_staging=staging, metadata=args.metadata)
+                   figma=args.figma, figma_staging=staging,
+                   speech=args.speech, speech_tokens_per_minute=args.speech_tokens_per_minute,
+                   metadata=args.metadata)
     skip = {out.resolve()} if out else set()
     if args.figma:
         from .figma_model import cache_root, default_model_path

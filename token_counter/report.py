@@ -15,18 +15,23 @@ from .tokens import ENCODING_NAME
 
 TOKEN_COLUMNS = ["clean_tokens", "dirty_tokens", "clean_attachment_text_tokens", "attachment_text_tokens",
                  "image_tokens", "attachment_tokens",
-                 "clean_with_attachments", "dirty_with_attachments", "unique_clean_with_attachments", "duplicate_tokens"]
+                 "clean_with_attachments", "dirty_with_attachments", "unique_clean_with_attachments", "duplicate_tokens",
+                 # Speech estimate for audio/video; kept apart so the columns above stay comparable with old reports.
+                 "media_seconds", "media_speech_tokens", "clean_with_attachments_speech",
+                 "dirty_with_attachments_speech", "unique_clean_with_attachments_speech"]
 FILE_COLUMNS = ["file", "category", "format", "size_bytes", "method", "is_attachment", "clean_chars", "chars",
                 *TOKEN_COLUMNS, "images", "counted", "error", "clean_counted", "duplicate_of", "base64_tokens", "note"]
 SUMMARY_COLUMNS = ["files", "attachment_files", "size_bytes", *TOKEN_COLUMNS, "images", "duplicate_files",
-                   "errors", "clean_errors", "not_counted", "text_tokens", "total_tokens"]
+                   "errors", "clean_errors", "not_counted", "media_files", "media_no_duration", "text_tokens", "total_tokens"]
 DEFINITIONS = {
     "clean_tokens": "Main text without export service fields, JSON keys, HTML/Markdown markup or document metadata. "
-                    "Heuristic extraction; meaningful numbers and business fields remain. Attachments excluded.",
+                    "Heuristic extraction; meaningful numbers and business fields remain. Attachments excluded. "
+                    "Byte-identical copies within a source count once (see duplicate_of).",
     "dirty_tokens": "Main text with service fields and markup. JSON/text is counted verbatim; documents as extracted "
                     "text, tables and metadata. Attachments excluded.",
     "attachment_text_tokens": "Full extracted text of attachment files, including their service fields.",
-    "clean_attachment_text_tokens": "Attachment text after removing service fields and markup.",
+    "clean_attachment_text_tokens": "Attachment text after removing service fields and markup. "
+                                    "Byte-identical copies within a source count once.",
     "image_tokens": "GPT-4o vision estimate for standalone and embedded images: low=85; high=85+170 per "
                     "512px tile after fitting within 2048px and limiting the short side to 768px. "
                     "Round down the long side when limiting the short side. No enlargement. "
@@ -35,13 +40,24 @@ DEFINITIONS = {
     "base64_tokens": "o200k_base tokens in the locally encoded raw bytes of each reported file. "
                      "A separate string estimate, excluded from all text, image and attachment totals.",
     "attachment_tokens": "attachment_text_tokens + image_tokens. Image cost is added exactly once.",
-    "clean_with_attachments": "clean_tokens + clean_attachment_text_tokens + image_tokens.",
+    "clean_with_attachments": "clean_tokens + clean_attachment_text_tokens + image_tokens, "
+                              "without byte-identical copies within each source.",
     "dirty_with_attachments": "dirty_tokens + attachment_tokens; the complete counted input, including duplicates.",
-    "unique_clean_with_attachments": "clean_with_attachments after removing byte-identical files within each source. "
+    "unique_clean_with_attachments": "Same as clean_with_attachments (kept for compatibility): byte-identical files "
+                                     "within each source counted once. "
                                      "Compared within the same content type and main/attachment role. Different "
                                      "JSON/Markdown representations of the same records remain distinct.",
     "duplicate_tokens": "dirty_with_attachments belonging to byte-identical copies within the same source. "
                         "Already included in dirty_with_attachments; do not add again.",
+    "media_seconds": "Audio/video duration in seconds read from the container header (no decoding). "
+                     "Zero when the duration could not be read.",
+    "media_speech_tokens": "Speech tokens of audio/video: media_seconds / 60 x --speech-tokens-per-minute "
+                           "(default calibrated on transcripts of recorded calls).",
+    "clean_with_attachments_speech": "clean_with_attachments + media_speech_tokens of non-duplicate files.",
+    "dirty_with_attachments_speech": "dirty_with_attachments + media_speech_tokens.",
+    "unique_clean_with_attachments_speech": "Same as clean_with_attachments_speech.",
+    "media_files": "Number of audio/video files.",
+    "media_no_duration": "Audio/video files whose duration could not be read.",
     "attachment_files": "Number of files classified as attachments, including unsupported attachments.",
     "duplicate_files": "Number of byte-identical copies within the source, content type and main/attachment role.",
     "is_attachment": "Attachment directories/archives and e-mail attachments (including nested files); "
@@ -102,14 +118,21 @@ def mark_duplicates(rows: list[Row]) -> None:
 
 
 def _token_record(row: Row) -> dict:
+    # Clean counts exclude byte-identical copies; dirty counts keep every file verbatim.
+    dup = bool(row.duplicate_of)
     return {
-        "clean_tokens": row.clean_tokens, "dirty_tokens": row.dirty_tokens,
-        "clean_attachment_text_tokens": row.clean_attachment_text_tokens,
+        "clean_tokens": 0 if dup else row.clean_tokens, "dirty_tokens": row.dirty_tokens,
+        "clean_attachment_text_tokens": 0 if dup else row.clean_attachment_text_tokens,
         "attachment_text_tokens": row.attachment_text_tokens, "image_tokens": row.image_tokens,
-        "attachment_tokens": row.attachment_tokens, "clean_with_attachments": row.clean_with_attachments,
+        "attachment_tokens": row.attachment_tokens,
+        "clean_with_attachments": 0 if dup else row.clean_with_attachments,
         "dirty_with_attachments": row.dirty_with_attachments,
-        "unique_clean_with_attachments": 0 if row.duplicate_of else row.clean_with_attachments,
-        "duplicate_tokens": row.total_tokens if row.duplicate_of else 0,
+        "unique_clean_with_attachments": 0 if dup else row.clean_with_attachments,
+        "duplicate_tokens": row.total_tokens if dup else 0,
+        "media_seconds": row.media_seconds, "media_speech_tokens": row.media_speech_tokens,
+        "clean_with_attachments_speech": 0 if dup else row.clean_with_attachments_speech,
+        "dirty_with_attachments_speech": row.dirty_with_attachments_speech,
+        "unique_clean_with_attachments_speech": 0 if dup else row.clean_with_attachments_speech,
     }
 
 
@@ -149,9 +172,14 @@ def summarize(rows: list[Row], by: str, with_languages: bool | None = None) -> t
         g["errors"] += row.error
         g["clean_errors"] += row.counted and not row.clean_counted
         g["duplicate_files"] += bool(row.duplicate_of)
+        g["media_files"] += row.category == "media"
+        g["media_no_duration"] += row.media_no_duration
     summary = [{by: k, **v, **(languages.record(language_counts[k], language_columns) if with_languages else {})}
                for k, v in sorted(groups.items(), key=lambda kv: -kv[1]["total_tokens"])]
+    for s in summary:
+        s["media_seconds"] = round(s["media_seconds"], 1)
     total = {by: "TOTAL", **{c: sum(s[c] for s in summary) for c in SUMMARY_COLUMNS}}
+    total["media_seconds"] = round(total["media_seconds"], 1)
     if with_languages:
         combined: Counter = Counter()
         for counts in language_counts.values():
@@ -396,6 +424,9 @@ def _markdown(records, sources, categories, columns, summary_columns,
         f"**Full input with attachments: {_n(total['dirty_with_attachments'])}**; "
         f"clean with attachments: {_n(total['clean_with_attachments'])}; "
         f"unique clean with attachments: {_n(total['unique_clean_with_attachments'])}.\n\n"
+        f"With attachments + speech ({_n(total['media_speech_tokens'])} tokens for "
+        f"{total['media_seconds'] / 3600:,.1f} h of audio/video): full "
+        f"{_n(total['dirty_with_attachments_speech'])}; clean {_n(total['clean_with_attachments_speech'])}.\n\n"
     )
     language_section = ""
     if language_table is not None:
@@ -473,6 +504,11 @@ def print_summary(rows: list[Row], top: int = 25, *, with_languages: bool = Fals
           f"(text {_n(total['text_tokens'])}, images {_n(total['image_tokens'])})")
     print(f"Clean text: {_n(total['clean_tokens'])}; clean with attachments: {_n(total['clean_with_attachments'])}; "
           f"unique clean with attachments: {_n(total['unique_clean_with_attachments'])}")
+    if total["media_seconds"] or total["media_no_duration"]:
+        print(f"Audio/video: {total['media_files']} files, {total['media_seconds'] / 3600:,.1f} h, "
+              f"speech {_n(total['media_speech_tokens'])} tokens (duration unknown: "
+              f"{total['media_no_duration']}); with attachments + speech: clean "
+              f"{_n(total['clean_with_attachments_speech'])}, dirty {_n(total['dirty_with_attachments_speech'])}")
     print(f"Exact duplicate files: {total['duplicate_files']} ({_n(total['duplicate_tokens'])} full tokens); "
           f"read errors: {total['errors']}; clean extraction errors: {total['clean_errors']}")
     if with_languages:

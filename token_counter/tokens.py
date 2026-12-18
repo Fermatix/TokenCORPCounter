@@ -7,7 +7,6 @@ import hashlib
 import math
 import os
 import re
-import tempfile
 from fractions import Fraction
 from pathlib import Path
 from typing import BinaryIO
@@ -33,8 +32,16 @@ _VOCABULARY_URL = "https://openaipublic.blob.core.windows.net/encodings/o200k_ba
 _VOCABULARY_HASH = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
 
 
+def _cache_dir() -> str:
+    """tiktoken's cache folder; a persistent one by default, because the OS purges the temp folder."""
+    if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
+        os.environ["TIKTOKEN_CACHE_DIR"] = str(Path.home() / ".cache" / "tiktoken")
+    return os.environ.get("TIKTOKEN_CACHE_DIR", os.environ.get("DATA_GYM_CACHE_DIR", ""))
+
+
 def prepare_encoding() -> None:
     """Explicit setup step: allow tiktoken to download its public vocabulary."""
+    _cache_dir()
     tiktoken.get_encoding(ENCODING_NAME)
 
 
@@ -43,8 +50,7 @@ def encoding() -> tiktoken.Encoding:
     if _encoding is None:
         # Check the same cache and hash as tiktoken before calling it: otherwise
         # a missing/corrupt cache would silently trigger an HTTP request.
-        cache_dir = os.environ.get("TIKTOKEN_CACHE_DIR", os.environ.get(
-            "DATA_GYM_CACHE_DIR", os.path.join(tempfile.gettempdir(), "data-gym-cache")))
+        cache_dir = _cache_dir()
         cache_key = hashlib.sha1(_VOCABULARY_URL.encode()).hexdigest()
         cache = Path(cache_dir) / cache_key
         if not cache_dir or not cache.is_file() or hashlib.sha256(cache.read_bytes()).hexdigest() != _VOCABULARY_HASH:

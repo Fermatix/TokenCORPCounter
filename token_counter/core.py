@@ -12,6 +12,11 @@ if TYPE_CHECKING:
     from .metadata.facts import Facts
 
 
+# Median o200k tokens of transcript speech text per minute of recording: 177 over 20 Fermatix calls
+# (IQR 164-207; with timestamps and speaker labels 244). See README, "Audio and video".
+SPEECH_TOKENS_PER_MINUTE = 180.0
+
+
 @dataclass
 class Options:
     image_detail: str = "high"
@@ -22,6 +27,8 @@ class Options:
     languages_only: bool = False
     figma: bool = False
     figma_staging: str = ""
+    speech: bool = True  # estimate speech tokens of audio/video from the container duration
+    speech_tokens_per_minute: float = SPEECH_TOKENS_PER_MINUTE
     metadata: bool = True
 
     def __post_init__(self) -> None:
@@ -102,6 +109,9 @@ class Row:
     error: bool = False
     language_counts: dict[str, int] | None = None
     language_excluded_letters: int = 0
+    media_seconds: float = 0.0
+    media_speech_tokens: int = 0
+    media_no_duration: bool = False
     meta: Facts | None = None  # metadata facts of this file, merged per source in the metadata table
     meta_error: str = ""  # records of this file could not be parsed; kept out of the token sheets
 
@@ -132,6 +142,14 @@ class Row:
     @property
     def dirty_with_attachments(self) -> int:
         return self.text_tokens + self.image_tokens
+
+    @property
+    def clean_with_attachments_speech(self) -> int:
+        return self.clean_with_attachments + self.media_speech_tokens
+
+    @property
+    def dirty_with_attachments_speech(self) -> int:
+        return self.dirty_with_attachments + self.media_speech_tokens
 
     @property
     def total_tokens(self) -> int:

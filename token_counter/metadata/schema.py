@@ -37,7 +37,8 @@ COLUMNS: list[tuple[str, str, str, str, str]] = [
     ("raw_tokens_with_attachments", "Raw tokens incl. attachments", "tokens", "volume",
      "Same as dirty_with_attachments on the sources sheet."),
     ("clean_base_tokens", "Clean base tokens", "tokens", "volume",
-     "Clean text tokens of main-content files, attachments by the metadata rule excluded."),
+     "Clean text tokens of main-content files, attachments by the metadata rule and byte-identical "
+     "copies within the source excluded."),
     ("raw_base_tokens", "Raw base tokens", "tokens", "volume",
      "Full text tokens of main-content files, attachments by the metadata rule excluded."),
     ("base_characters", "Base characters", "chars", "volume",
@@ -96,6 +97,11 @@ COLUMNS: list[tuple[str, str, str, str, str]] = [
     ("crm_contacts", "CRM contacts", "count", "crm_support", "Distinct CRM contacts."),
     ("crm_activities", "CRM activities", "count", "crm_support", "Distinct CRM activities linked to leads."),
     ("media_files", "Audio and video files", "count", "calls", "Audio and video file rows, not calls."),
+    ("media_seconds", "Audio and video seconds", "seconds", "calls",
+     "Duration of audio and video from container headers, estimated from size when missing."),
+    ("media_speech_tokens", "Speech tokens", "tokens", "calls",
+     "Estimated speech tokens of audio and video (media_speech_tokens of the sources sheet); "
+     "not included in the other token columns."),
 ]
 KEYS = [c[0] for c in COLUMNS]
 DEFINITIONS = {c[0]: c[4] for c in COLUMNS}
