@@ -274,6 +274,8 @@ def _discord(ctx: _Ctx, r: dict, env, key) -> bool:
         channel = _id(envelope.get("channel"))
         if channel is None and env is not None:
             env.discord = True  # DiscordChatExporter may write the channel after the messages
+        elif channel is None and ctx.file and "/threads/" not in ctx.file.replace("\\", "/"):
+            channel = ctx.file  # one file per channel; thread files are not channels
     _chat(ctx, "discord", _id(r["id"]), channel, r["author"], _get(r, "timestamp", "created_at"),
           _length(r.get("attachments")), _id(parent))
     return True
@@ -1124,6 +1126,37 @@ def handle_telegram_html(src: Source, rel: str, facts: Facts) -> bool:
     return parser.seen
 
 
+# --- LinkedIn data export: messages.csv -------------------------------------------------------
+
+_LINKEDIN = {"CONVERSATION ID", "FROM", "DATE", "CONTENT"}
+
+
+def handle_linkedin_csv(src: Source, rel: str, facts: Facts) -> bool:
+    """LinkedIn "Get a copy of your data": one row per message, conversations by ID, no message IDs."""
+    import csv
+
+    if src.ext != ".csv":
+        return False
+    with src.open() as raw:
+        stream = io.TextIOWrapper(raw, encoding="utf-8-sig", errors="replace", newline="")
+        reader = csv.DictReader(stream)
+        if not reader.fieldnames or not _LINKEDIN <= {name.strip() for name in reader.fieldnames}:
+            return False
+        _measure(facts, "linkedin", ("message", "reply", "message_author", "message_file", "channel", "thread"))
+        for row in reader:
+            conversation = (row.get("CONVERSATION ID") or "").strip()
+            date = (row.get("DATE") or "").strip()
+            author = (row.get("SENDER PROFILE URL") or row.get("FROM") or "").strip()
+            if not conversation:
+                facts.count("linkedin", "message")
+            else:
+                facts.unique("linkedin", "channel", conversation)
+                facts.unique("linkedin", "message", f"{conversation}/{date}/{author}")
+            facts.unique("linkedin", "message_author", author or None)
+            facts.created(date.replace(" UTC", "+00:00") if date.endswith(" UTC") else date)
+    return True
+
+
 # --- Notion Markdown export -----------------------------------------------------------------
 
 _NOTION_PAGE = re.compile(r"(?:^|[ _-])([0-9a-f]{32})\.md$")
@@ -1139,4 +1172,5 @@ def handle_notion(src: Source, rel: str, facts: Facts) -> bool:
     return True
 
 
-HANDLERS = [handle_email, handle_msg, handle_json, handle_jsonl, handle_xml, handle_telegram_html, handle_notion]
+HANDLERS = [handle_email, handle_msg, handle_json, handle_jsonl, handle_xml, handle_telegram_html, handle_notion,
+            handle_linkedin_csv]

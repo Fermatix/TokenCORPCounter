@@ -122,7 +122,7 @@ Every report also gets a metadata table, schema `corp-metadata-report/1`: one ro
 - `.json`: a `metadata` section with `schema`, `tool`, `generated_at`, `tokenizer`, `stage`, `columns` and `rows`.
 - `.csv`: the table is written beside the report as `<name>.metadata.csv`. `.md`: a `Metadata` section.
 
-Each source gets a data type. When its records are recognized, the platform decides (`detected_by` = `records`): Messenger, Task tracker, Wiki, Design, Email, CRM or Support. Otherwise the kinds of files decide (`detected_by` = `file types`): Calls & meetings when at least half are audio/video, Documents when at least half are Word, PDF, presentation, spreadsheet or Markdown files, else Files. The readable sheets select sources by data type (or by a nonzero value of their own metrics) and show:
+Each source gets a data type. When its records are recognized, the platform decides (`detected_by` = `records`): Messenger, Task tracker, Wiki, Design, Email, CRM or Support. Otherwise the kinds of files decide (`detected_by` = `file types`): Calls & meetings when at least half are audio/video or the source is named like calls, meetings or transcripts (`source name`), Documents when at least half are Word, PDF, presentation, spreadsheet or Markdown files, else Files. The readable sheets select sources by data type (or by a nonzero value of their own metrics) and show:
 
 | Sheet | Data types | Columns |
 |---|---|---|
@@ -138,7 +138,7 @@ An empty cell means "not measured"; `0` is a measured zero. Record counts come f
 
 | Kind | Formats |
 |---|---|
-| Messengers | Slack (daily channel files), Telegram (`result.json` and Telegram Desktop HTML `messages*.html`), Discord, Mattermost (DataExporter, bulk JSONL) |
+| Messengers | Slack (daily channel files, per-channel JSONL), Telegram (`result.json` and Telegram Desktop HTML `messages*.html`), Discord (API, DiscordChatExporter, per-channel JSONL), Mattermost (DataExporter, bulk JSONL), LinkedIn (`messages.csv` of the data export) |
 | Task trackers | Jira (DataExporter, JSON, XML backup), YouTrack (DataExporter, JSON), Trello (DataExporter, board JSON), Redmine JSON |
 | Documents and wikis | Confluence (DataExporter, XML backup, JSON), Notion (Markdown export: pages only), Figma (DataExporter, comments JSON) |
 | E-mail | `.eml`, `.msg`, `.mbox` (one row per message), mailbox JSON |
@@ -158,7 +158,7 @@ Rules:
 | `source` | text | A folder or file directly inside --path; an archive in the root is one source. With --metadata-depth N, folders and archives N levels deep. |
 | `platforms` | text | Recognized export formats, comma separated. Empty: only files, no recognized records. |
 | `data_type` | text | Messenger, Task tracker, Wiki, Design, Email, CRM, Support from the recognized platforms; without recognized records, from file types: Documents, Calls & meetings or Files. |
-| `detected_by` | text | records: export format recognized from its records; file types: only the kinds of files are known. |
+| `detected_by` | text | records: export format recognized from its records; file types: from the kinds of files; source name: a folder named like calls, meetings or transcripts without recognized records. |
 | `stage` | text | --stage given at run time: original or anonymized. Empty when not given. |
 | `export_status` | text | partial: an exporter reported gaps; complete: every recognized export reported none; empty: no exporter report, or a report that does not state completeness (for example a quick export). |
 | `export_mode` | text | Exporter mode such as quick or full, when reported. |

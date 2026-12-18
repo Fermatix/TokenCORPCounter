@@ -103,6 +103,7 @@ class TypeAndViewTest(unittest.TestCase):
             Row("Drive/c.json", "json", "json", "text", 10),
             Row("Calls/a.mp3", "media", "mp3", "media", 10, is_attachment=True),
             Row("Misc/a.bin", "binary", "bin", "binary", 10, is_attachment=True),
+            Row("calls/2024-01-02.txt", "text", "txt", "text", 10),
         ])
         by = {r["source"]: r for r in rows}
         self.assertEqual((by["Chat/"]["data_type"], by["Chat/"]["detected_by"]), ("Messenger", "records"))
@@ -110,10 +111,11 @@ class TypeAndViewTest(unittest.TestCase):
                          ("Documents", "file types", 2))
         self.assertEqual(by["Calls/"]["data_type"], "Calls & meetings")
         self.assertEqual(by["Misc/"]["data_type"], "Files")
+        self.assertEqual((by["calls/"]["data_type"], by["calls/"]["detected_by"]), ("Calls & meetings", "source name"))
         self.assertEqual([r["source"] for r in view_rows("Messengers", rows)], ["Chat/"])
         self.assertEqual([r["source"] for r in view_rows("Documents & Wikis", rows)], ["Drive/"])
         # Media inside a chat export also shows up among audio and video.
-        self.assertEqual([r["source"] for r in view_rows("Audio & video", rows)], ["Calls/", "Chat/"])
+        self.assertEqual([r["source"] for r in view_rows("Audio & video", rows)], ["Calls/", "Chat/", "calls/"])
         self.assertEqual(set(view_rows("Messengers", rows)[0]), {"source", "platforms", "chats", "messages",
                          "threads", "replies", "message_participants", "message_attachments", "start_date",
                          "end_date"})

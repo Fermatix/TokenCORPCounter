@@ -10,6 +10,9 @@ from ..core import Row
 from ..tokens import ENCODING_NAME
 from .extract import is_attachment
 from .facts import Facts
+# Source names that mean recorded calls or their transcripts when no records are recognized.
+_CALLS = re.compile(r"call|meeting|zoom|transcri|recording|звон|созвон|встреч|транскриб", re.I)
+
 from .schema import DATA_TYPES, DOCUMENT_CATEGORIES, ENTITY_COLUMNS, KEYS, SCHEMA, COLUMNS, VIEWS
 
 
@@ -116,7 +119,8 @@ def build_rows(rows: list[Row], *, stage: str | None = None, languages_only: boo
         elif files:
             # No recognized records: the kinds of files decide.
             record["detected_by"] = "file types"
-            if totals["media_files"] * 2 >= files:
+            if totals["media_files"] * 2 >= files or _CALLS.search(source):
+                record["detected_by"] = "file types" if totals["media_files"] * 2 >= files else "source name"
                 types = ["Calls & meetings"]
             elif totals["document_files"] * 2 >= files:
                 types = ["Documents"]

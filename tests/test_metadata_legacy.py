@@ -141,6 +141,33 @@ class LegacyChats(unittest.TestCase):
             "platforms": "slack", "data_type": "Messenger", "chats": 2, "messages": 5, "threads": 1, "replies": 2,
             "message_participants": 3, "message_attachments": 0})
 
+    def test_linkedin_messages_csv(self):
+        header = "CONVERSATION ID,CONVERSATION TITLE,FROM,SENDER PROFILE URL,TO,RECIPIENT PROFILE URLS,DATE,SUBJECT,CONTENT,FOLDER\n"
+        rows = [
+            "c1,,Ann,https://example.com/in/ann,Bob,https://example.com/in/bob,2024-01-02 10:00:00 UTC,,hi,INBOX",
+            "c1,,Bob,https://example.com/in/bob,Ann,https://example.com/in/ann,2024-01-03 10:00:00 UTC,,re,INBOX",
+            "c2,,Ann,https://example.com/in/ann,Eve,https://example.com/in/eve,2024-02-01 10:00:00 UTC,,x,INBOX",
+        ]
+        got = run({"li/messages.csv": header + "\n".join(rows) + "\n",
+                   "li/guide_messages.csv": header + rows[0] + "\n",
+                   "li/Skills.csv": "Name\nPython\n"})["li"]
+        self.assertEqual(pick(got, "platforms", "data_type", "chats", "messages", "message_participants",
+                              "start_date", "end_date"),
+                         {"platforms": "linkedin", "data_type": "Messenger", "chats": 2, "messages": 3,
+                          "message_participants": 2, "start_date": "2024-01-02", "end_date": "2024-02-01"})
+
+    def test_discord_jsonl_per_channel_files(self):
+        def msg(mid, reply=None):
+            return {"id": mid, "created_at": "2024-01-02T10:00:00+00:00",
+                    "author": {"id": "100000000000000001", "username": "user"}, "content": "x",
+                    "attachments": [], "embeds": [], "reply_to": reply}
+
+        rows = run({"dc/srv/channels/0001_general.jsonl": jsonl(msg("200000000000000001"), msg("200000000000000002")),
+                    "dc/srv/channels/0002_random.jsonl": jsonl(msg("200000000000000003")),
+                    "dc/srv/threads/0001__general__2024.jsonl": jsonl(msg("200000000000000004", "200000000000000001"))})
+        self.assertEqual(pick(rows["dc"], "chats", "messages", "replies", "threads"),
+                         {"chats": 2, "messages": 4, "replies": 1, "threads": 1})
+
     def test_telegram_single_chat_with_late_id_and_repeats(self):
         messages = [tg_message(10, T1, "user1", text="  "),
                     tg_message(11, T1 + 5, "user2", reply_to_message_id=10, text=[{"type": "plain", "text": "ok"}]),

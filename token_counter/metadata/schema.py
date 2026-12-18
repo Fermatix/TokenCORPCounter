@@ -13,7 +13,7 @@ DATA_TYPES = {
     "slack": "Messenger", "telegram": "Messenger", "discord": "Messenger", "mattermost": "Messenger",
     "jira": "Task tracker", "youtrack": "Task tracker", "trello": "Task tracker", "redmine": "Task tracker",
     "confluence": "Wiki", "notion": "Wiki", "figma": "Design",
-    "email": "Email", "close": "CRM", "intercom": "Support",
+    "email": "Email", "close": "CRM", "intercom": "Support", "linkedin": "Messenger",
 }
 
 # (key, label, unit, group, definition). Order is the column order of the table.
@@ -27,7 +27,8 @@ COLUMNS: list[tuple[str, str, str, str, str]] = [
      "Messenger, Task tracker, Wiki, Design, Email, CRM, Support from the recognized platforms; without "
      "recognized records, from file types: Documents, Calls & meetings or Files."),
     ("detected_by", "Detected by", "text", "identity",
-     "records: export format recognized from its records; file types: only the kinds of files are known."),
+     "records: export format recognized from its records; file types: from the kinds of files; source name: "
+     "a folder named like calls, meetings or transcripts without recognized records."),
     ("stage", "Stage", "text", "identity",
      "--stage given at run time: original or anonymized. Empty when not given."),
     ("export_status", "Export status", "text", "identity",
