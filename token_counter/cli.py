@@ -9,7 +9,7 @@ import os
 import sys
 import tempfile
 import time
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -53,8 +53,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="do not read audio/video durations or count speech tokens")
     p.add_argument("--exclude", action="append", default=[], metavar="GLOB",
                    help="skip files and folders matching a glob, repeatable: --exclude '*.log'")
-    p.add_argument("--workers", type=int, default=os.cpu_count() or 4,
-                   help="number of parallel processes (default: all CPU cores)")
+    # Lingua already uses native threads. More file processes duplicate its models and can
+    # contend for CPU; three were faster than two, four or twelve on the mixed benchmark.
+    p.add_argument("--workers", type=int, default=min(3, os.cpu_count() or 1),
+                   help="number of parallel file workers (default: up to 3 to limit model copies)")
     p.add_argument("--max-member-mb", type=int, default=2048,
                    help="do not extract archive members larger than N MB (zip bomb guard)")
     p.add_argument("--no-files", dest="files", action="store_false", default=True,
@@ -131,6 +133,30 @@ def _scan_file(file: Path, rel: str, opts: Options, metadata_depth: int = 1) -> 
     if opts.metadata:
         _merge_file_facts(rows, metadata_depth)
     return rows
+
+
+def _scan_files(pool, files: list[tuple[Path, str]], opts: Options, metadata_depth: int, workers: int):
+    """Keep the task queue bounded while starting the largest files first."""
+    order = iter(sorted(range(len(files)), key=lambda i: -_size(files[i][0])))
+    pending = {}
+
+    def refill() -> None:
+        while len(pending) < workers * 2:
+            i = next(order, None)
+            if i is None:
+                break
+            pending[pool.submit(_scan_file, *files[i], opts, metadata_depth)] = i
+
+    refill()
+    while pending:
+        completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+        while completed:
+            future = completed.pop()
+            i = pending.pop(future)
+            rows = future.result()
+            del future
+            yield i, rows
+            refill()
 
 
 def _merge_file_facts(rows: list[Row], depth: int) -> None:
@@ -216,18 +242,14 @@ def _run(args: argparse.Namespace, root: Path, out: Path | None, staging: str = 
     facts: dict = {}  # metadata merged per source as files finish, so only one copy stays in memory
     show_progress = sys.stderr.isatty()
     workers = min(max(1, args.workers), len(files))
-    use_processes = workers > 1 and len(files) > 1
+    use_processes = workers > 1 and opts.languages
     executor = ProcessPoolExecutor if use_processes else ThreadPoolExecutor
     executor_options = {"mp_context": get_context("spawn")} if use_processes else {}
-    # The largest files start first, so a big archive found last does not run alone at the end.
-    order = sorted(range(len(files)), key=lambda i: -_size(files[i][0]))
     finished = [False] * len(files)
     merged = 0  # metadata is merged in file order, so the result does not depend on timing
     with executor(max_workers=workers, **executor_options) as pool:
-        futures = {pool.submit(_scan_file, *files[i], opts, args.metadata_depth): i for i in order}
-        for done, fut in enumerate(as_completed(futures), 1):
-            i = futures[fut]
-            results[i] = fut.result()
+        for done, (i, file_rows) in enumerate(_scan_files(pool, files, opts, args.metadata_depth, workers), 1):
+            results[i] = file_rows
             finished[i] = True
             if args.metadata:
                 from .metadata.table import collect_facts
